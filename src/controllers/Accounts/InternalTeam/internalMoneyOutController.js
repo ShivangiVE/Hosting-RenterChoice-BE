@@ -15,8 +15,8 @@ const getAddress = (building) => {
   if (!building) return "—";
 
   return (
-    building.formData?.fullAddress ||
     building.formData?.address ||
+    building.formData?.fullAddress ||
     building.buildingAbbreviation ||
     "—"
   );

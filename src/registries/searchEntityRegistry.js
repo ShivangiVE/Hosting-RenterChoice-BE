@@ -98,6 +98,23 @@ const createdByOnlyScope = async (req) => {
  */
 const noRowScope = async () => ({});
 
+// $project expression: trimmed `address`, or `fallback` when address is
+// missing/non-string/blank ($ifNull alone treats "" as a value).
+const addressOr = (addressPath, fallback) => ({
+  $let: {
+    vars: {
+      a: {
+        $cond: [
+          { $eq: [{ $type: addressPath }, "string"] },
+          { $trim: { input: addressPath } },
+          "",
+        ],
+      },
+    },
+    in: { $cond: [{ $eq: ["$$a", ""] }, fallback, "$$a"] },
+  },
+});
+
 const searchEntityRegistry = {
   WorkOrder: {
     model: WorkOrder,
@@ -248,12 +265,7 @@ const searchEntityRegistry = {
       ],
     }),
     project: {
-      title: {
-        $ifNull: [
-          "$formData.fullAddress",
-          { $ifNull: ["$formData.address", "$buildingAbbreviation"] },
-        ],
-      },
+      title: addressOr("$formData.address", "$buildingAbbreviation"),
       // subtitle: "$formData.city",
     },
     buildRoute: (doc) => `/buildings/${doc._id}`,
@@ -303,17 +315,10 @@ const searchEntityRegistry = {
     ],
     project: {
       title: "$unitNumber",
-      subtitle: {
-        $ifNull: [
-          "$_parentBuilding.formData.fullAddress",
-          {
-            $ifNull: [
-              "$_parentBuilding.formData.address",
-              "$_parentBuilding.buildingAbbreviation",
-            ],
-          },
-        ],
-      },
+      subtitle: addressOr(
+        "$_parentBuilding.formData.address",
+        "$_parentBuilding.buildingAbbreviation",
+      ),
     },
 
     buildRoute: (doc) => `/buildings/units/${doc._id}`,
