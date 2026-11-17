@@ -360,6 +360,8 @@ const sendAlreadyHandled = async (res, id) => {
   const reason = {
     withdrawn: "The vendor withdrew this request",
     superseded: "The vendor replaced this request with a newer one",
+    cancelled:
+      "This request was already closed: the company was deactivated and its banking details were erased under the retention policy",
   }[r.status];
   return sendError(
     res,
@@ -435,15 +437,38 @@ exports.reviewPaymentInfoChangeRequest = async (req, res) => {
       .lean();
     if (!claimed) return sendAlreadyHandled(res, id);
 
-    // Put it back to pending if the company can't be updated
-    const release = () =>
-      PaymentInfoChangeRequest.updateOne(
-        { _id: id, status: "approved", appliedAt: null },
-        {
-          $set: { status: "pending" },
-          $unset: { reviewedBy: 1, reviewedAt: 1, reviewNotes: 1 },
-        },
-      );
+    // Put it back to pending if the company can't be updated.
+    // Returns false if a newer pending request now exists (unique index):
+    // this one is then marked superseded instead.
+    const release = async () => {
+      try {
+        await PaymentInfoChangeRequest.updateOne(
+          { _id: id, status: "approved", appliedAt: null },
+          {
+            $set: { status: "pending" },
+            $unset: { reviewedBy: 1, reviewedAt: 1, reviewNotes: 1 },
+          },
+        );
+        return true;
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        // A newer pending request exists, so this one has been replaced
+        await PaymentInfoChangeRequest.updateOne(
+          { _id: id, status: "approved", appliedAt: null },
+          {
+            $set: { status: "superseded" },
+            $unset: {
+              reviewedBy: 1,
+              reviewedAt: 1,
+              reviewNotes: 1,
+              [ENCRYPTED_PATH]: 1,
+            },
+          },
+        );
+        clearAlerts(id);
+        return false;
+      }
+    };
 
     try {
       const p = claimed.proposed;
@@ -456,7 +481,7 @@ exports.reviewPaymentInfoChangeRequest = async (req, res) => {
         }),
       ]);
       if (!bankOk) {
-        await release();
+        if (!(await release())) return sendAlreadyHandled(res, id);
         return sendError(
           res,
           "The selected bank is no longer available. Reject this request so the vendor can choose another bank.",
@@ -464,7 +489,7 @@ exports.reviewPaymentInfoChangeRequest = async (req, res) => {
         );
       }
       if (!requesterOk) {
-        await release();
+        if (!(await release())) return sendAlreadyHandled(res, id);
         return sendError(
           res,
           "The vendor who submitted this is no longer part of the company. Please reject it.",
@@ -472,7 +497,7 @@ exports.reviewPaymentInfoChangeRequest = async (req, res) => {
         );
       }
       if (!p.accountNumberEncrypted) {
-        await release();
+        if (!(await release())) return sendAlreadyHandled(res, id);
         return sendError(
           res,
           "This request is incomplete. Please reject it.",
@@ -512,7 +537,7 @@ exports.reviewPaymentInfoChangeRequest = async (req, res) => {
         .lean();
 
       if (!company) {
-        await release();
+        if (!(await release())) return sendAlreadyHandled(res, id);
         return sendError(
           res,
           "This company is inactive, so its payment info can't be changed.",

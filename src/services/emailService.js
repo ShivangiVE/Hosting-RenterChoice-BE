@@ -4,6 +4,13 @@ const User = require("../models/User");
 // Nodemailer transporter
 const transporter = nodemailer.createTransport({
   service: "Gmail",
+  // Reuse authenticated SMTP connections instead of reconnecting per email
+  pool: true,
+  maxConnections: 3,
+  // Fail fast instead of hanging requests on a stuck SMTP server
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 20000,
   auth: {
     user: process.env.EMAIL_USER,
     pass: process.env.EMAIL_PASS,
