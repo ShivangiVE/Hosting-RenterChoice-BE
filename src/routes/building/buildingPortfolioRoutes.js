@@ -5,6 +5,7 @@ const {
   createBuilding,
   createPortfolio,
   getBuildingDetails,
+  getBuildingOwners,
   getPortfolioDetails,
   getAllBuildings,
   getAllPortfolios,
@@ -69,6 +70,13 @@ router.get(
   protect,
   authorize(...ALLOWED_INTERNAL_ROLES),
   getUnitsByBuilding,
+);
+
+router.get(
+  "/building/:id/owners",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getBuildingOwners,
 );
 
 router.get(
