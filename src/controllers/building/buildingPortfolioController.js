@@ -3,6 +3,7 @@ const Building = require("../../models/Building");
 const FormTemplate = require("../../models/FormTemplate");
 const Portfolio = require("../../models/Portfolio");
 const User = require("../../models/User");
+const Contact = require("../../models/ContactCards/Contact");
 const WorkOrder = require("../../models/WorkOrder");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const AuditService = require("../../services/auditService");
@@ -289,6 +290,87 @@ exports.getBuildingDetails = async (req, res) => {
     return sendError(
       res,
       err.message || "Failed to fetch building details",
+      500,
+    );
+  }
+};
+
+// Owners attached to a building through its portfolio
+exports.getBuildingOwners = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+
+    // Team scope (same rule as getAllBuildings) — null means Admin
+    const allowedUserIds = await resolveTeamUserIds(req.user);
+    const filter = { _id: id };
+    if (allowedUserIds !== null) filter.createdBy = { $in: allowedUserIds };
+
+    const building = await Building.findOne(filter).select("portfolio").lean();
+    if (!building) return sendError(res, "Building not found", 404);
+
+    const portfolio = building.portfolio
+      ? await Portfolio.findById(building.portfolio)
+          .select("portfolioName status owners")
+          .lean()
+      : null;
+    if (!portfolio) {
+      return sendSuccess(res, "Building owners fetched", {
+        portfolio: null,
+        owners: [],
+      });
+    }
+
+    const owners = portfolio.owners?.length
+      ? await User.find({
+          _id: { $in: portfolio.owners },
+          role: "Owner",
+          isActive: true,
+        })
+          .select("preferredName firstName lastName fullName email phone")
+          .lean()
+      : [];
+
+    // Contact card ids for all owners in one query (active cards only)
+    const contactByUser = new Map();
+    if (owners.length) {
+      const contacts = await Contact.find({
+        user: { $in: owners.map((o) => o._id) },
+        contactType: "Owner",
+        isActive: true,
+      })
+        .select("_id user")
+        .lean();
+      for (const c of contacts) {
+        const key = String(c.user);
+        if (!contactByUser.has(key)) contactByUser.set(key, c._id);
+      }
+    }
+
+    return sendSuccess(res, "Building owners fetched", {
+      portfolio: {
+        id: portfolio._id,
+        name: portfolio.portfolioName,
+        status: portfolio.status,
+      },
+      owners: owners.map((o) => ({
+        ownerId: o._id,
+        contactCardId: contactByUser.get(String(o._id)) || null,
+        name:
+          o.preferredName ||
+          [o.firstName, o.lastName].filter(Boolean).join(" ") ||
+          o.fullName ||
+          "",
+        phone: o.phone || "",
+        email: o.email || "",
+      })),
+    });
+  } catch (err) {
+    return sendError(
+      res,
+      err.message || "Failed to fetch building owners",
       500,
     );
   }
