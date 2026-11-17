@@ -232,14 +232,16 @@ exports.createTeam = async (req, res) => {
 
   const { errors, data, admin } = validateCreatePayload(scope.body);
 
-  // Banking is optional, but all-or-nothing once any bank field is filled
-  const banking = await validateBankDetails(scope.body.banking, {
-    optional: true,
-  });
+  // Banking is optional, but all-or-nothing once any bank field is filled.
+  // Independent lookups run together; responses keep the same order below.
+  const [banking, emailTaken] = await Promise.all([
+    validateBankDetails(scope.body.banking, { optional: true }),
+    User.exists({ email: admin.email }),
+  ]);
   errors.push(...banking.errors);
   if (errors.length) return sendError(res, errors.join(", "), 400);
 
-  if (await User.exists({ email: admin.email })) {
+  if (emailTaken) {
     return sendError(res, "A user with this email already exists", 409);
   }
 
@@ -446,7 +448,7 @@ async function loadBrokerageStructure(brokerageId) {
     teamType: "franchise",
   })
     .select("businessLegalName companyCity status admin")
-    .populate("admin", "preferredName email isActive role")
+    .populate("admin", "preferredName email isActive role isLPM")
     .lean();
   if (!brokerage) return null;
 
@@ -456,7 +458,7 @@ async function loadBrokerageStructure(brokerageId) {
       parentBrokerage: brokerage._id,
     })
       .select("businessLegalName companyCity status admin createdAt")
-      .populate("admin", "preferredName email isActive role")
+      .populate("admin", "preferredName email isActive role isLPM")
       .sort({ businessLegalName: 1 })
       .lean(),
     loadBrokerageStaff(brokerage),

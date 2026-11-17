@@ -3,7 +3,15 @@ const mongoose = require("mongoose");
 
 const { ObjectId } = mongoose.Schema.Types;
 
-const STATUSES = ["pending", "approved", "rejected", "withdrawn", "superseded"];
+// "cancelled" = closed by the system (company deactivated, banking details purged)
+const STATUSES = [
+  "pending",
+  "approved",
+  "rejected",
+  "withdrawn",
+  "superseded",
+  "cancelled",
+];
 
 // The banking details the vendor wants saved
 const proposedEpaySchema = new mongoose.Schema(
@@ -26,7 +34,8 @@ const proposedEpaySchema = new mongoose.Schema(
 
 const paymentInfoChangeRequestSchema = new mongoose.Schema(
   {
-    company: { type: ObjectId, ref: "Company", required: true, index: true },
+    // Indexed via { company, reviewedAt } and the partial unique index below
+    company: { type: ObjectId, ref: "Company", required: true },
 
     // Who entered the details (kept forever for the record)
     requestedBy: { type: ObjectId, ref: "User", required: true },
@@ -48,6 +57,9 @@ const paymentInfoChangeRequestSchema = new mongoose.Schema(
     reviewedAt: { type: Date, default: null },
     reviewNotes: { type: String, trim: true, maxlength: 1000 },
     appliedAt: { type: Date, default: null },
+
+    // Stamped when the retention purge strips full banking fields from this request
+    bankingErasedAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
@@ -55,7 +67,11 @@ const paymentInfoChangeRequestSchema = new mongoose.Schema(
 // Only one open request per company at a time
 paymentInfoChangeRequestSchema.index(
   { company: 1 },
-  { unique: true, partialFilterExpression: { status: "pending" } },
+  {
+    unique: true,
+    partialFilterExpression: { status: "pending" },
+    name: "company_pending_unique",
+  },
 );
 paymentInfoChangeRequestSchema.index({ company: 1, reviewedAt: -1 });
 
