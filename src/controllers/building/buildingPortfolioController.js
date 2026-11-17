@@ -117,7 +117,6 @@ async function saveSubmission(formType, formData, userId) {
 
     const defaultFields = {
       address: "",
-      fullAddress: "",
       buildingType: "",
       unitType: "",
       buildingName: "",
@@ -404,7 +403,7 @@ exports.getAllBuildings = async (req, res) => {
     if (sortBy) {
       const sortableFieldMap = {
         address: "formData.address",
-        fullAddress: "formData.fullAddress",
+        fullAddress: "formData.address", // legacy sort key → address
         unitType: "formData.unitType",
         monthlyRent: "formData.monthlyRent",
         status: "status",

@@ -91,7 +91,6 @@ exports.createUnit = async (req, res) => {
 
     const inheritedFormData = {
       address: parent.formData?.address || "",
-      fullAddress: parent.formData?.fullAddress || "",
       city: parent.formData?.city || "",
       buildingType: parent.formData?.buildingType || "",
     };
