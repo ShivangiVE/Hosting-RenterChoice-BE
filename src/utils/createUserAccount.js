@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const { createInviteToken, createUnusablePassword } = require("./inviteToken");
 
 const LIMITS = {
   legalName: 100,
@@ -15,20 +16,24 @@ const PHONE_RE = /^\+?[0-9\s().-]{7,30}$/;
 const clean = (value) =>
   value === undefined || value === null ? "" : String(value).trim();
 
-const parseNewUserInput = (body = {}) => {
+// requirePassword: false → invite flow; body.password is never read
+const parseNewUserInput = (body = {}, { requirePassword = true } = {}) => {
   const legalName = clean(body.legalName);
   const preferredName = clean(body.preferredName);
   const fullName = clean(body.fullName);
   const contactInfo = clean(body.contactInfo);
   const emailSignature = clean(body.emailSignature);
   const email = clean(body.email).toLowerCase();
-  const password = body.password === undefined ? "" : String(body.password);
+  const password =
+    !requirePassword || body.password === undefined
+      ? ""
+      : String(body.password);
 
   if (!legalName) return { error: "Legal name is required" };
   if (!preferredName) return { error: "Preferred name is required" };
   if (!email) return { error: "Email is required" };
   if (!EMAIL_RE.test(email)) return { error: "Enter a valid email address" };
-  if (!password) return { error: "Password is required" };
+  if (requirePassword && !password) return { error: "Password is required" };
   if (contactInfo && !PHONE_RE.test(contactInfo)) {
     return { error: "Enter a valid work / contact number" };
   }
@@ -51,7 +56,7 @@ const parseNewUserInput = (body = {}) => {
       legalName,
       preferredName,
       email,
-      password,
+      ...(requirePassword && { password }),
 
       ...(fullName && { fullName }),
       ...(contactInfo && { contactInfo }),
@@ -71,21 +76,35 @@ const toCreatedUser = (user) => ({
   emailSignature: user.emailSignature,
 });
 
-const createUserAccount = async (body, { role, createdBy } = {}) => {
-  const { error, data } = parseNewUserInput(body);
+// invite: true → no password from the admin; the user gets a one-time
+// "set your password" token instead (caller sends the email after saving).
+const createUserAccount = async (
+  body,
+  { role, createdBy, invite = false } = {},
+) => {
+  const { error, data } = parseNewUserInput(body, {
+    requirePassword: !invite,
+  });
   if (error) return { error, status: 400 };
 
   if (await User.exists({ email: data.email })) {
     return { error: "User already exists", status: 409 };
   }
 
+  const newInvite = invite ? createInviteToken() : null;
+
   try {
     const user = await User.create({
       ...data,
+      ...(newInvite && {
+        password: createUnusablePassword(),
+        inviteTokenHash: newInvite.tokenHash,
+        inviteExpires: newInvite.expiresAt,
+      }),
       role,
       ...(createdBy && { createdBy }),
     });
-    return { user };
+    return newInvite ? { user, inviteToken: newInvite.token } : { user };
   } catch (err) {
     if (err?.code === 11000) {
       return { error: "User already exists", status: 409 };

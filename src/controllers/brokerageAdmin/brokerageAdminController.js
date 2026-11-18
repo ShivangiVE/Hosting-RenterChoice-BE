@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const User = require("../../models/User");
 const { sendError, sendSuccess } = require("../../utils/response");
 const generateToken = require("../../utils/generateToken");
@@ -8,6 +9,14 @@ const {
   toCreatedUser,
 } = require("../../utils/createUserAccount");
 const { buildTeamUserProfileHandlers } = require("../../utils/teamUserProfile");
+const {
+  INVITE_SELECT,
+  trySendUserInvite,
+  resendUserInvite,
+  createdWithInviteMessage,
+  isInvitePending,
+  withInvitePending,
+} = require("../../utils/userInvite");
 
 const CREATABLE_BROKERAGE_STAFF_ROLES = BROKERAGE_STAFF_ROLES;
 
@@ -40,21 +49,28 @@ const withTeamName = (admin) => ({
   isActive: admin.isActive,
   createdAt: admin.createdAt,
   teamName: admin.team?.businessLegalName || "",
+  invitePending: isInvitePending(admin),
 });
 
 // BrokerageAdmin creates OfficeAdmins
 exports.createOfficeAdmin = async (req, res) => {
   try {
-    const { user, error, status } = await createUserAccount(req.body, {
-      role: "OfficeAdmin",
-      createdBy: req.user._id,
-    });
+    // Invite flow: body.password is ignored; the user sets their own
+    const { user, inviteToken, error, status } = await createUserAccount(
+      req.body,
+      { role: "OfficeAdmin", createdBy: req.user._id, invite: true },
+    );
     if (error) return sendError(res, error, status);
+
+    const inviteEmailSent = await trySendUserInvite({
+      user,
+      token: inviteToken,
+    });
 
     return sendSuccess(
       res,
-      "Office admin created successfully",
-      toCreatedUser(user),
+      createdWithInviteMessage("Office admin", user.email, inviteEmailSent),
+      { ...toCreatedUser(user), inviteEmailSent },
       201,
     );
   } catch (err) {
@@ -75,10 +91,11 @@ exports.createBrokerageStaff = async (req, res) => {
       );
     }
 
-    const { user, error, status } = await createUserAccount(req.body, {
-      role,
-      createdBy: req.user._id,
-    });
+    // Invite flow: body.password is ignored; the user sets their own
+    const { user, inviteToken, error, status } = await createUserAccount(
+      req.body,
+      { role, createdBy: req.user._id, invite: true },
+    );
     if (error) return sendError(res, error, status);
 
     // Link the staff member to the brokerage itself. If this ever fails, the
@@ -90,10 +107,15 @@ exports.createBrokerageStaff = async (req, res) => {
       );
     }
 
+    const inviteEmailSent = await trySendUserInvite({
+      user,
+      token: inviteToken,
+    });
+
     return sendSuccess(
       res,
-      `${role} created successfully`,
-      toCreatedUser(user),
+      createdWithInviteMessage(role, user.email, inviteEmailSent),
+      { ...toCreatedUser(user), inviteEmailSent },
       201,
     );
   } catch (err) {
@@ -106,7 +128,9 @@ exports.createBrokerageStaff = async (req, res) => {
 exports.getMyOfficeAdmins = async (req, res) => {
   try {
     const admins = await User.find(myOfficeAdminsFilter(req.user._id))
-      .select("preferredName email isActive createdAt team")
+      .select(
+        "preferredName email isActive createdAt team inviteAcceptedAt +inviteTokenHash",
+      )
       .populate("team", "businessLegalName")
       .lean();
 
@@ -127,14 +151,61 @@ exports.getMyOfficeAdmins = async (req, res) => {
 // BrokerageAdmin lists their own BrokerageAccounts / BrokerageUser staff
 exports.getMyBrokerageStaff = async (req, res) => {
   try {
-    const staff = await User.find(brokerageStaffFilter(req.user))
-      .select("preferredName email role isActive createdAt")
+    const rows = await User.find(brokerageStaffFilter(req.user))
+      .select(
+        "preferredName email role isActive createdAt inviteAcceptedAt +inviteTokenHash",
+      )
       .sort({ preferredName: 1 })
       .lean();
 
-    return sendSuccess(res, "Brokerage staff retrieved", { staff });
+    return sendSuccess(res, "Brokerage staff retrieved", {
+      staff: rows.map((row) => withInvitePending(row)),
+    });
   } catch (err) {
     return sendError(res, "Failed to fetch brokerage staff", 500);
+  }
+};
+
+const sendResendResult = (res, result) =>
+  result.ok
+    ? sendSuccess(res, result.message)
+    : sendError(res, result.message, result.status);
+
+// POST /api/brokerageAdmin/brokerage-staff/:id/resend-invite
+exports.resendBrokerageStaffInvite = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return sendError(res, "Invalid user id", 400);
+    }
+    const staff = await User.findOne({
+      _id: req.params.id,
+      ...brokerageStaffFilter(req.user),
+    }).select(INVITE_SELECT);
+    if (!staff) return sendError(res, "Brokerage staff not found", 404);
+
+    return sendResendResult(res, await resendUserInvite(staff));
+  } catch (err) {
+    console.error("resendBrokerageStaffInvite error:", err?.message || err);
+    return sendError(res, "Failed to resend invitation", 500);
+  }
+};
+
+// POST /api/brokerageAdmin/office-admins/:id/resend-invite
+exports.resendOfficeAdminInvite = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return sendError(res, "Invalid user id", 400);
+    }
+    const admin = await User.findOne({
+      _id: req.params.id,
+      ...myOfficeAdminsFilter(req.user._id),
+    }).select(INVITE_SELECT);
+    if (!admin) return sendError(res, "Office admin not found", 404);
+
+    return sendResendResult(res, await resendUserInvite(admin));
+  } catch (err) {
+    console.error("resendOfficeAdminInvite error:", err?.message || err);
+    return sendError(res, "Failed to resend invitation", 500);
   }
 };
 

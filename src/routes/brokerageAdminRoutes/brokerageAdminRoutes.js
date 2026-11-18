@@ -17,6 +17,8 @@ const {
   deleteBrokerageStaff,
   getTeamUserProfile,
   updateTeamUserProfile,
+  resendBrokerageStaffInvite,
+  resendOfficeAdminInvite,
 } = require("../../controllers/brokerageAdmin/brokerageAdminController");
 
 // All routes: authenticated + BrokerageAdmin only
@@ -29,6 +31,9 @@ router.get("/brokerage-staff", getMyBrokerageStaff);
 router.get("/office-admins/:officeAdminId/team", getOfficeAdminTeam);
 router.get("/teams", getMyTeamsGrouped);
 router.post("/impersonate/:officeAdminId", impersonateOfficeAdmin);
+// New "set your password" link for users who haven't accepted yet
+router.post("/brokerage-staff/:id/resend-invite", resendBrokerageStaffInvite);
+router.post("/office-admins/:id/resend-invite", resendOfficeAdminInvite);
 router.patch("/users/:userId/toggle-status", toggleUserStatus);
 // Edit team user: LPM only (name changes are Master Admin only)
 router.get("/users/:id/profile", getTeamUserProfile);

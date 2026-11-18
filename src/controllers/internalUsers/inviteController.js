@@ -1,15 +1,11 @@
 const User = require("../../models/User");
 const { sendError, sendSuccess } = require("../../utils/response");
 const { hashToken } = require("../../utils/inviteToken");
+const { ROLE_LABELS } = require("../../utils/userInvite");
 
 
 // At least 8 chars with a letter and a number
 const STRONG_PASSWORD = /^(?=.*[A-Za-z])(?=.*\d).{8,128}$/;
-
-const ROLE_LABELS = {
-  BrokerageAdmin: "Brokerage Admin",
-  OfficeAdmin: "Team Admin",
-};
 
 
 const INVALID_LINK =
