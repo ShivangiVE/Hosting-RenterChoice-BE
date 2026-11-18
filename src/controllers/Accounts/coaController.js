@@ -17,9 +17,10 @@ const {
   accountNameConflictMessage,
   mapMongooseFieldErrors,
 } = require("../../utils/coaValidation");
-const { toExactRegex } = require("../../utils/stringUtils");
+const { toExactRegex, escapeRegex } = require("../../utils/stringUtils");
 const Counter = require("../../utils/Counter");
 const { sendError, sendSuccess } = require("../../utils/response");
+const AuditService = require("../../services/auditService");
 
 // =========================
 // COA create/update error responses
@@ -411,17 +412,47 @@ exports.updateAccount = async (req, res) => {
   }
 };
 
+const ACCOUNT_STATUS_FILTERS = {
+  active: { isActive: true },
+  inactive: { isActive: false },
+  all: {},
+};
+
+// Whole-number query param within [min, max]; anything else -> fallback.
+const parseIntParam = (value, fallback, min, max) => {
+  if (typeof value !== "string" || !/^\d+$/.test(value.trim())) {
+    return fallback;
+  }
+  const n = Number(value.trim());
+  return n >= min && n <= max ? n : fallback;
+};
+
 exports.getAccounts = async (req, res) => {
   try {
-    const { search, accountType, page = 1, limit = 10 } = req.query;
+    const { search, accountType } = req.query;
+    const page = parseIntParam(req.query.page, 1, 1, Number.MAX_SAFE_INTEGER);
+    const limit = parseIntParam(req.query.limit, 10, 1, 100);
     const skip = (page - 1) * limit;
 
-    const filter = {
-      isActive: true,
-    };
+    // Default "active" keeps existing callers unchanged.
+    const status = req.query.status ?? "active";
 
-    if (search?.trim()) {
-      const searchTerm = search.trim();
+    if (
+      typeof status !== "string" ||
+      !Object.hasOwn(ACCOUNT_STATUS_FILTERS, status)
+    ) {
+      return sendFieldErrors(res, [
+        {
+          field: "status",
+          message: "Status must be one of: active, inactive, all.",
+        },
+      ]);
+    }
+
+    const filter = { ...ACCOUNT_STATUS_FILTERS[status] };
+
+    if (typeof search === "string" && search.trim()) {
+      const searchTerm = escapeRegex(search.trim());
 
       filter.$or = [
         {
@@ -540,6 +571,12 @@ exports.getAccountsDropdown = async (req, res) => {
 
 exports.archiveAccount = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return sendFieldErrors(res, [
+        { field: "id", message: "Invalid account id." },
+      ]);
+    }
+
     const account = await Account.findById(req.params.id);
 
     if (!account) {
@@ -550,28 +587,162 @@ exports.archiveAccount = async (req, res) => {
       return sendError(res, "Account already archived", 400);
     }
 
+    // One shared timestamp: activateAccount restores only the sub-accounts
+    // whose deletedAt equals the account's deletedAt.
+    const now = new Date();
+
     account.isActive = false;
-    account.deletedAt = new Date();
+    account.deletedAt = now;
     account.deletedBy = req.user._id;
 
     await account.save();
 
-    await SubAccount.updateMany(
+    // Only active sub-accounts; ones removed earlier keep their own deletedAt.
+    const subResult = await SubAccount.updateMany(
       {
         account: account._id,
+        isActive: true,
       },
       {
         $set: {
           isActive: false,
-          deletedAt: new Date(),
+          deletedAt: now,
           deletedBy: req.user._id,
         },
       },
     );
 
+    AuditService.logActivity({
+      entityType: "account",
+      entityId: account._id,
+      action: "deactivated",
+      actionDetails: `Chart of accounts account ${account.accountNumber} deactivated (${subResult.modifiedCount} sub-account(s) deactivated)`,
+      changes: [{ field: "isActive", oldValue: true, newValue: false }],
+      performedBy: req.user._id,
+      ipAddress: req.ip,
+      userAgent: req.get("User-Agent"),
+    }).catch((e) => console.error("[COA] archive audit failed:", e?.message));
+
     return sendSuccess(res, "Account archived successfully");
   } catch (err) {
-    return sendError(res, err.message, 500);
+    return handleCoaSaveError(req, res, err, "archiveAccount");
+  }
+};
+
+exports.activateAccount = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return sendFieldErrors(res, [
+        { field: "id", message: "Invalid account id." },
+      ]);
+    }
+
+    const account = await Account.findById(id)
+      .select("accountName accountNumber isActive deletedAt")
+      .lean();
+
+    if (!account) {
+      return sendError(res, "Account not found", 404, {
+        code: "NOT_FOUND",
+        errors: [],
+      });
+    }
+
+    const sendAlreadyActive = () =>
+      sendError(res, "This account is already active.", 400, {
+        code: "ALREADY_ACTIVE",
+        errors: [],
+      });
+
+    if (account.isActive) {
+      return sendAlreadyActive();
+    }
+
+    // =========================
+    // Block if an active account already uses this name
+    // =========================
+
+    const nameHolder = await findActiveAccountByName(account.accountName, id);
+
+    if (nameHolder) {
+      return sendConflict(
+        res,
+        "accountName",
+        accountNameConflictMessage(nameHolder),
+      );
+    }
+
+    // =========================
+    // Atomic reactivate (only if still inactive)
+    // =========================
+
+    const reactivated = await Account.findOneAndUpdate(
+      { _id: id, isActive: false },
+      {
+        $set: {
+          isActive: true,
+          deletedAt: null,
+          deletedBy: null,
+          updatedBy: req.user._id,
+        },
+      },
+      { new: true },
+    );
+
+    if (!reactivated) {
+      return sendAlreadyActive();
+    }
+
+    // =========================
+    // Restore only sub-accounts archived together with the account
+    // (same deletedAt). Older archives have no exact match -> none restored.
+    // =========================
+
+    let restoredCount = 0;
+
+    if (account.deletedAt) {
+      const subResult = await SubAccount.updateMany(
+        {
+          account: reactivated._id,
+          isActive: false,
+          deletedAt: account.deletedAt,
+        },
+        {
+          $set: {
+            isActive: true,
+            deletedAt: null,
+            deletedBy: null,
+          },
+        },
+      );
+
+      restoredCount = subResult.modifiedCount;
+    }
+
+    AuditService.logActivity({
+      entityType: "account",
+      entityId: reactivated._id,
+      action: "reactivated",
+      actionDetails: `Chart of accounts account ${reactivated.accountNumber} reactivated (${restoredCount} sub-account(s) restored)`,
+      changes: [{ field: "isActive", oldValue: false, newValue: true }],
+      performedBy: req.user._id,
+      ipAddress: req.ip,
+      userAgent: req.get("User-Agent"),
+    }).catch((e) => console.error("[COA] activate audit failed:", e?.message));
+
+    const subAccounts = await SubAccount.find({
+      account: reactivated._id,
+      isActive: true,
+    });
+
+    return sendSuccess(res, "Account reactivated successfully", {
+      account: reactivated,
+      subAccounts,
+    });
+  } catch (err) {
+    return handleCoaSaveError(req, res, err, "activateAccount");
   }
 };
 

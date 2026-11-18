@@ -11,6 +11,7 @@ const {
   updateAccount,
   previewAccountNumber,
   archiveAccount,
+  activateAccount,
 } = require("../../controllers/Accounts/coaController");
 
 const router = express.Router();
@@ -35,5 +36,7 @@ router.get("/:accountId/subaccounts", protect, getSubAccounts);
 router.put("/:id", protect, authorize("Admin"), updateAccount);
 
 router.delete("/:id", protect, authorize("Admin"), archiveAccount);
+
+router.patch("/:id/activate", protect, authorize("Admin"), activateAccount);
 
 module.exports = router;
