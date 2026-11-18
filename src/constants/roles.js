@@ -61,6 +61,9 @@ const PAYMENT_INFO_REVIEWER_ROLES = ["Admin", "OfficeAdmin", "InternalTeam"];
 // Who can be a Licensed Property Manager: Team Admins + internal team users
 const LPM_ELIGIBLE_ROLES = ["OfficeAdmin", ...TEAM_ROLES];
 
+// Who can create / change / remove team users (Office Admin routes)
+const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
+
 module.exports = {
   INTERNAL_TEAM,
   INTERNAL_TEAM_ROLES,
@@ -76,4 +79,5 @@ module.exports = {
   OWNER_REQUEST_REVIEWER_ROLES,
   PAYMENT_INFO_REVIEWER_ROLES,
   LPM_ELIGIBLE_ROLES,
+  TEAM_MANAGER_ROLES,
 };

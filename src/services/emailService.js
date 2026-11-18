@@ -1,5 +1,6 @@
 const nodemailer = require("nodemailer");
 const User = require("../models/User");
+const { INVITE_TTL_DAYS } = require("../utils/inviteToken");
 
 // Nodemailer transporter
 const transporter = nodemailer.createTransport({
@@ -142,7 +143,7 @@ If access should be restored, reactivate ${isPlural ? "them" : "it"} from the Po
 };
 
 // Invitation for a newly created Brokerage Admin / Team Admin
-// (link is single-use and expires in 72 hours)
+// (link is single-use and expires in INVITE_TTL_DAYS (90) days)
 const sendTeamAdminInviteEmail = async ({
   to,
   name,
@@ -157,7 +158,7 @@ Hi ${name},
 
 You have been added as ${roleLabel} for ${teamName} on Renters Choice.
 
-Set your password using the link below (valid for 72 hours, can be used once):
+Set your password using the link below (valid for ${INVITE_TTL_DAYS} days, can be used once):
 ${link}
 
 If you weren't expecting this email, you can ignore it.
@@ -168,7 +169,7 @@ If you weren't expecting this email, you can ignore it.
       <p>Hi ${escapeHtml(name)},</p>
       <p>You have been added as <strong>${escapeHtml(roleLabel)}</strong> for
         <strong>${escapeHtml(teamName)}</strong> on Renters Choice.</p>
-      <p>Click the button below to set your password. This link is valid for 72 hours and can be used once.</p>
+      <p>Click the button below to set your password. This link is valid for ${INVITE_TTL_DAYS} days and can be used once.</p>
       <p style="margin:24px 0">
         <a href="${escapeHtml(link)}"
            style="background:#018898;color:#ffffff;padding:12px 24px;border-radius:24px;text-decoration:none;font-weight:600">

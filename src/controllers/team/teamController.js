@@ -13,6 +13,7 @@ const { validateBankDetails } = require("../../utils/bankDetails");
 const bcrypt = require("bcryptjs");
 const AuditService = require("../../services/auditService");
 const UserStatusLog = require("../../models/UserStatusLog");
+const { withInvitePending } = require("../../utils/userInvite");
 
 // ── Rules ──────────────────────────────────────────────────────────────────
 // Franchise = Brokerage, Expansion = Team/Office (client, Oct 26 call).
@@ -437,9 +438,12 @@ function loadBrokerageStaff(brokerage) {
     });
   }
   return User.find({ role: { $in: BROKERAGE_STAFF_ROLES }, $or: scopes })
-    .select("preferredName email role isActive createdAt")
+    .select(
+      "preferredName email role isActive createdAt inviteAcceptedAt +inviteTokenHash",
+    )
     .sort({ preferredName: 1 })
-    .lean();
+    .lean()
+    .then((rows) => rows.map((row) => withInvitePending(row)));
 }
 
 async function loadBrokerageStructure(brokerageId) {
@@ -458,7 +462,10 @@ async function loadBrokerageStructure(brokerageId) {
       parentBrokerage: brokerage._id,
     })
       .select("businessLegalName companyCity status admin createdAt")
-      .populate("admin", "preferredName email isActive role isLPM")
+      .populate(
+        "admin",
+        "preferredName email isActive role isLPM inviteAcceptedAt +inviteTokenHash",
+      )
       .sort({ businessLegalName: 1 })
       .lean(),
     loadBrokerageStaff(brokerage),
@@ -499,6 +506,8 @@ async function loadBrokerageStructure(brokerageId) {
     staff,
     expansions: expansions.map((t) => ({
       ...t,
+      // invitePending added; the invite fields themselves are not sent
+      admin: t.admin ? withInvitePending(t.admin) : t.admin,
       members: membersByTeam.get(String(t._id)) || [],
     })),
   };
