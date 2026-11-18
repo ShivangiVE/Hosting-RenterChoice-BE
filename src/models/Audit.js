@@ -9,6 +9,7 @@ const AUDIT_ENTITY_TYPES = [
   "team",
   "company",
   "settings",
+  "account",
 ];
 
 // Every action the app logs
