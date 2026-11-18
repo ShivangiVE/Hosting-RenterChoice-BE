@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const { ACCOUNT_TYPES } = require("../../constants/coaConstants");
 const Account = require("../../models/Accounts/Account");
 const SubAccount = require("../../models/Accounts/SubAccount");
@@ -5,87 +6,163 @@ const SubAccount = require("../../models/Accounts/SubAccount");
 const {
   generateCOAAccountNumber,
 } = require("../../utils/coaAccountNumberGenerator");
-const { validateAccountNumber } = require("../../utils/coaValidation");
+const {
+  validateAccountNumber,
+  accountTypeLabel,
+  accountNumberRangeMessage,
+  validateCreateAccountPayload,
+  validateUpdateAccountPayload,
+  validationSummaryMessage,
+  accountNumberConflictMessage,
+  accountNameConflictMessage,
+  mapMongooseFieldErrors,
+} = require("../../utils/coaValidation");
+const { toExactRegex } = require("../../utils/stringUtils");
 const Counter = require("../../utils/Counter");
 const { sendError, sendSuccess } = require("../../utils/response");
+
+// =========================
+// COA create/update error responses
+// { status:false, message, code, errors:[{ field, message }] }
+// =========================
+
+const COA_SAVE_FAILED_MSG =
+  "Something went wrong while saving the account. Please try again.";
+
+const sendFieldErrors = (res, errors) =>
+  sendError(res, validationSummaryMessage(errors), 400, {
+    code: "VALIDATION_ERROR",
+    errors,
+  });
+
+const sendConflict = (res, field, message) =>
+  sendError(res, message, 409, {
+    code: "DUPLICATE_RECORD",
+    errors: [{ field, message }],
+  });
+
+const findAccountNumberHolder = (accountNumber) =>
+  Account.findOne({ accountNumber })
+    .select("accountName accountNumber isActive")
+    .lean();
+
+const findActiveAccountByName = (accountName, excludeId) =>
+  Account.findOne({
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+    isActive: true,
+    accountName: toExactRegex(accountName, "i"),
+  })
+    .select("accountName accountNumber")
+    .lean();
+
+const handleCoaSaveError = async (req, res, err, action) => {
+  if (err?.code === 11000 && err.keyPattern?.accountNumber) {
+    const accountNumber = String(err.keyValue?.accountNumber ?? "");
+    let holder = null;
+
+    if (accountNumber) {
+      holder = await findAccountNumberHolder(accountNumber).catch(() => null);
+    }
+
+    return sendConflict(
+      res,
+      "accountNumber",
+      holder
+        ? accountNumberConflictMessage(accountNumber, holder)
+        : "This account number is already in use.",
+    );
+  }
+
+  const fieldErrors = mapMongooseFieldErrors(err);
+  if (fieldErrors) return sendFieldErrors(res, fieldErrors);
+
+  console.error(`[COA] ${action} failed`, {
+    userId: req.user?._id?.toString(),
+    error: err,
+  });
+
+  return sendError(res, COA_SAVE_FAILED_MSG, 500, {
+    code: "SERVER_ERROR",
+    errors: [],
+  });
+};
 
 exports.createAccount = async (req, res) => {
   try {
     const {
       accountName,
       accountType,
-      accountNumber,
       autoGenerate,
       autoApplyPrepayment = false,
       brokerageIncome = false,
       description,
-      subAccounts = [],
     } = req.body;
 
     // =========================
-    // Required Validations
+    // Validate payload up front
     // =========================
 
-    if (!accountName?.trim()) {
-      return sendError(res, "Account name is required", 400);
-    }
+    const { errors, manualNumber, subAccountNames } =
+      validateCreateAccountPayload(req.body);
 
-    if (!accountType) {
-      return sendError(res, "Account type is required", 400);
-    }
-
-    if (!autoGenerate && !accountNumber) {
-      return sendError(
-        res,
-        "Account number is required when auto generate is false",
-        400,
-      );
-    }
-
-    // =========================
-    // Validate Account Type
-    // =========================
-
-    const VALID_TYPES = ["BANK", "LIABILITY", "RE", "INCOME", "EXPENSE"];
-
-    if (!VALID_TYPES.includes(accountType)) {
-      return sendError(res, "Invalid account type", 400);
+    if (errors.length) {
+      return sendFieldErrors(res, errors);
     }
 
     // =========================
     // Prevent Duplicate Account Name
     // =========================
 
-    const accountNameExists = await Account.findOne({
-      isActive: true,
-      accountName: {
-        $regex: `^${accountName.trim()}$`,
-        $options: "i",
-      },
-    });
+    const accountNameExists = await findActiveAccountByName(accountName);
+
     if (accountNameExists) {
-      return sendError(res, "Account name already exists", 400);
+      return sendConflict(
+        res,
+        "accountName",
+        accountNameConflictMessage(accountNameExists),
+      );
     }
 
     let finalAccountNumber;
 
     if (autoGenerate) {
-      finalAccountNumber = await generateCOAAccountNumber(accountType);
+      try {
+        finalAccountNumber = await generateCOAAccountNumber(accountType);
+      } catch (genErr) {
+        console.error("[COA] account number generation failed", {
+          userId: req.user?._id?.toString(),
+          error: genErr,
+        });
+
+        const message = `We couldn't generate an ${accountTypeLabel(accountType)} account number. Enter one manually or try again.`;
+
+        return sendError(res, message, 500, {
+          code: "ACCOUNT_NUMBER_GENERATION_FAILED",
+          errors: [{ field: "accountNumber", message }],
+        });
+      }
     } else {
-      finalAccountNumber = accountNumber;
+      finalAccountNumber = manualNumber;
     }
 
     if (!validateAccountNumber(accountType, finalAccountNumber)) {
-      return sendError(res, `Invalid account number for ${accountType}`, 400);
+      return sendFieldErrors(res, [
+        {
+          field: "accountNumber",
+          message: accountNumberRangeMessage(accountType),
+        },
+      ]);
     }
 
-    const exists = await Account.findOne({
-      accountNumber: String(finalAccountNumber),
-      isActive: true,
-    });
+    // Matches the unique index (active + archived accounts).
+    const exists = await findAccountNumberHolder(String(finalAccountNumber));
 
     if (exists) {
-      return sendError(res, "Account number already exists", 400);
+      return sendConflict(
+        res,
+        "accountNumber",
+        accountNumberConflictMessage(String(finalAccountNumber), exists),
+      );
     }
 
     const account = await Account.create({
@@ -105,29 +182,20 @@ exports.createAccount = async (req, res) => {
 
       const expectedSequence = manualNumber - config.startFrom;
 
-      await Counter.findOneAndUpdate(
-        {
-          _id: config.counterId,
-          sequence_value: { $lt: expectedSequence },
-        },
-        {
-          $set: {
-            sequence_value: expectedSequence,
-          },
-        },
-        {
-          upsert: true,
-        },
-      );
+      // Only ever raise the counter; $max avoids the duplicate _id upsert
+      // that the old conditional filter caused.
+      if (Number.isFinite(expectedSequence)) {
+        await Counter.findOneAndUpdate(
+          { _id: config.counterId },
+          { $max: { sequence_value: expectedSequence } },
+          { upsert: true },
+        );
+      }
     }
 
-    if (subAccounts.length) {
-      const uniqueSubAccounts = [
-        ...new Set(subAccounts.map((name) => name.trim())),
-      ];
-
+    if (subAccountNames.length) {
       await SubAccount.insertMany(
-        uniqueSubAccounts.map((name) => ({
+        subAccountNames.map((name) => ({
           account: account._id,
           name,
         })),
@@ -143,7 +211,7 @@ exports.createAccount = async (req, res) => {
       subAccounts: createdSubAccounts,
     });
   } catch (err) {
-    return sendError(res, err.message, 500);
+    return handleCoaSaveError(req, res, err, "createAccount");
   }
 };
 
@@ -180,57 +248,48 @@ exports.updateAccount = async (req, res) => {
       autoApplyPrepayment = false,
       brokerageIncome = false,
       description,
-      subAccounts = [],
     } = req.body;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return sendFieldErrors(res, [
+        { field: "id", message: "Invalid account id." },
+      ]);
+    }
 
     const account = await Account.findById(id);
 
     if (!account) {
-      return sendError(res, "Account not found", 404);
-    }
-
-    if (req.body.accountType && req.body.accountType !== account.accountType) {
-      return sendError(
-        res,
-        "Account type cannot be changed after account creation",
-        400,
-      );
-    }
-
-    if (
-      req.body.accountNumber &&
-      req.body.accountNumber !== account.accountNumber
-    ) {
-      return sendError(
-        res,
-        "Account number cannot be changed after account creation",
-        400,
-      );
+      return sendError(res, "Account not found", 404, {
+        code: "NOT_FOUND",
+        errors: [],
+      });
     }
 
     // =========================
     // Validation
     // =========================
 
-    if (!accountName?.trim()) {
-      return sendError(res, "Account name is required", 400);
+    const { errors, subAccountNames } = validateUpdateAccountPayload(
+      req.body,
+      account,
+    );
+
+    if (errors.length) {
+      return sendFieldErrors(res, errors);
     }
 
     // =========================
     // Duplicate Name Check
     // =========================
 
-    const existingAccount = await Account.findOne({
-      _id: { $ne: id },
-      isActive: true,
-      accountName: {
-        $regex: `^${accountName.trim()}$`,
-        $options: "i",
-      },
-    });
+    const existingAccount = await findActiveAccountByName(accountName, id);
 
     if (existingAccount) {
-      return sendError(res, "Account name already exists", 400);
+      return sendConflict(
+        res,
+        "accountName",
+        accountNameConflictMessage(existingAccount),
+      );
     }
 
     // =========================
@@ -258,9 +317,7 @@ exports.updateAccount = async (req, res) => {
       normalizedName: item.name.trim().toLowerCase(),
     }));
 
-    const incomingSubAccounts = [
-      ...new Set(subAccounts.map((item) => item.trim()).filter(Boolean)),
-    ];
+    const incomingSubAccounts = subAccountNames;
 
     const incomingNames = incomingSubAccounts.map((item) => item.toLowerCase());
 
@@ -350,7 +407,7 @@ exports.updateAccount = async (req, res) => {
       subAccounts: updatedSubAccounts,
     });
   } catch (err) {
-    return sendError(res, err.message, 500);
+    return handleCoaSaveError(req, res, err, "updateAccount");
   }
 };
 
