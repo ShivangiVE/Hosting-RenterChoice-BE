@@ -15,6 +15,10 @@ const {
   sendPasswordChangedEmail,
 } = require("../../services/emailService");
 const { sendError, sendSuccess } = require("../../utils/response");
+const {
+  PASSWORD_RESET_REQUIRED,
+  PASSWORD_RESET_REQUIRED_MSG,
+} = require("../../utils/forceReset/sessionCheck");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const Company = require("../../models/ContactCards/Company");
 
@@ -522,6 +526,13 @@ exports.login = async (req, res, next) => {
       );
     }
 
+    // Admin force reset: the old password no longer works, so say why
+    if (user.mustResetPassword) {
+      return sendError(res, PASSWORD_RESET_REQUIRED_MSG, 403, {
+        code: PASSWORD_RESET_REQUIRED,
+      });
+    }
+
     const isMatch = await user.matchPassword(password);
 
     if (user.accountStatus === "invited") {
@@ -904,6 +915,12 @@ exports.resetPassword = async (req, res, next) => {
     user.resetPasswordOTP = undefined;
     user.resetPasswordExpires = undefined;
     user.resetPasswordOTPAttempts = 0;
+
+    // A new password also satisfies an admin force reset (no new
+    // passwordChangedAt: only a force reset sets that)
+    user.mustResetPassword = false;
+    user.resetTokenHash = undefined;
+    user.resetTokenExpires = undefined;
 
     await user.save();
 

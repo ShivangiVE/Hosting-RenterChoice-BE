@@ -1,4 +1,5 @@
 const { INVITE_TTL_DAYS } = require("../utils/inviteToken");
+const { maskEmail, scrubSensitive } = require("../utils/maskEmail");
 
 // Pooled transporter + sender, chosen by EMAIL_PROVIDER (gmail | ses | smtp)
 const { transporter, from } = require("./email/transport");
@@ -15,10 +16,16 @@ const sendEmail = async (to, subject, text, html) => {
     };
 
     await transporter.sendMail(mailOptions);
-    console.log(`Email sent to ${to}`);
+    console.log(`Email sent to ${maskEmail(to)}`);
   } catch (error) {
-    console.error("Email sending failed:", error);
-    throw new Error("Email sending failed");
+    const safeMsg = scrubSensitive(error?.message || String(error));
+    const code = error?.code
+      ? ` [${error.code}${error?.responseCode ? " " + error.responseCode : ""}]`
+      : "";
+    console.error("Email sending failed:" + code, safeMsg);
+    const e = new Error("Email sending failed");
+    e.cause = new Error(safeMsg + code);
+    throw e;
   }
 };
 
@@ -298,6 +305,42 @@ If you didn't request this, you can ignore this email — your password won't ch
   await sendEmail(to, subject, text, html);
 };
 
+// Admin force reset / reset link — single-use link, valid expiresInHours (72)
+const sendForceResetEmail = async ({ to, name, link, expiresInHours = 72 }) => {
+  const hours = Number(expiresInHours) || 72;
+  const subject = "Action required: set a new Renters Choice password";
+
+  const text = `
+Hi ${name || "there"},
+
+For security reasons, you need to set a new password for your Renters Choice account before you can sign in again.
+
+Set your new password using the link below (valid for ${hours} hours, can be used once):
+${link}
+
+If the link has expired, open the Renters Choice sign-in page and request a new reset link.
+If you have any questions, contact your administrator.
+  `;
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;font-size:15px;color:#282932;line-height:1.5">
+      <p>Hi ${escapeHtml(name || "there")},</p>
+      <p>For security reasons, you need to set a new password for your Renters Choice account before you can sign in again.</p>
+      <p style="margin:24px 0">
+        <a href="${escapeHtml(link)}"
+           style="background:#018898;color:#ffffff;padding:12px 24px;border-radius:24px;text-decoration:none;font-weight:600">
+          Set a new password
+        </a>
+      </p>
+      <p style="font-size:13px;color:#6B7280">This link is valid for ${hours} hours and can be used once. If it has expired, open the Renters Choice sign-in page and request a new reset link.</p>
+      <p style="font-size:13px;color:#6B7280">If the button doesn't work, copy this link into your browser:<br/>${escapeHtml(link)}</p>
+      <p style="font-size:13px;color:#6B7280">If you have any questions, contact your administrator.</p>
+    </div>
+  `;
+
+  await sendEmail(to, subject, text, html);
+};
+
 // Security notice after any successful password reset
 const sendPasswordChangedEmail = async ({ to, name }) => {
   const subject = "Your Renters Choice password was changed";
@@ -325,4 +368,5 @@ module.exports = {
   sendTeamAdminInviteEmail,
   sendOwnerPortfolioInviteEmail,
   sendOwnerAddedToPortfolioEmail,
+  sendForceResetEmail,
 };

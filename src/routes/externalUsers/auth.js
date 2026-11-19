@@ -18,6 +18,11 @@ const {
   verifyOwnerInvite,
 } = require("../../controllers/externlusers/authController");
 const {
+  resendResetLink,
+  validateResetToken,
+  completePasswordReset,
+} = require("../../controllers/passwordReset/passwordResetController");
+const {
   registerValidator,
   loginValidator,
 } = require("../../validators/authValidator");
@@ -141,6 +146,42 @@ const otpLimiter = rateLimit({
 router.post("/forgot", forgotLimiter, forgotPassword);
 router.post("/verify-otp", otpLimiter, verifyOtp);
 router.post("/reset", otpLimiter, resetPassword);
+
+// Reset link (admin force reset) — shared by ALL users, public, rate-limited per IP
+const resetLinkResendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    status: false,
+    message: "Too many requests. Please try again later.",
+  },
+});
+
+// validate + complete share one counter (page load + a retry or two)
+const resetLinkLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    status: false,
+    message: "Too many attempts. Please try again later.",
+  },
+});
+
+router.post(
+  "/password-reset/resend",
+  resetLinkResendLimiter,
+  resendResetLink,
+);
+router.post("/password-reset/validate", resetLinkLimiter, validateResetToken);
+router.post(
+  "/password-reset/complete",
+  resetLinkLimiter,
+  completePasswordReset,
+);
 
 // Protected routes
 router.put("/profile", protect, updateProfile);

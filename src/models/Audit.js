@@ -25,6 +25,7 @@ const AUDIT_ACTIONS = [
   "reactivated",
   // access
   "impersonated",
+  "password_reset_completed",
   // company payment info (E-Pay)
   "payment_info_updated",
   "payment_info_revealed",

@@ -174,6 +174,21 @@ const userSchema = new mongoose.Schema(
     // resetPasswordToken: { type: String, select: false, index: true },
     // resetPasswordTokenExpires: { type: Date, default: null },
 
+    // ── Admin force reset / reset link (all user types) ──
+    // true → login is blocked (403 PASSWORD_RESET_REQUIRED) until a new password is set
+    mustResetPassword: { type: Boolean, default: false, index: true },
+    // One-time reset link: only the SHA-256 hash is stored (utils/forceReset/resetToken)
+    resetTokenHash: {
+      type: String,
+      select: false,
+      index: { sparse: true },
+    },
+    resetTokenExpires: { type: Date, select: false },
+    // Set ONLY by an admin force reset: tokens issued before it are rejected
+    // by protect + the socket handshake (all platforms, incl. mobile)
+    passwordChangedAt: { type: Date },
+    forceResetRun: { type: mongoose.Schema.Types.ObjectId, default: null },
+
     // Portfolio-deactivation "notify team admin" throttling (Owner login
     // flow): max 3 sends total, 3-day gap required between each.
     portfolioNoticeCount: { type: Number, default: 0 },

@@ -5,6 +5,10 @@ const Conversation = require("./src/models/Communication/Conversation");
 const WorkOrder = require("./src/models/WorkOrder");
 const { canSendMessage } = require("./src/domain/chatPolicy");
 const allowedOrigins = require("./src/config/corsOrigins");
+const {
+  PASSWORD_RESET_REQUIRED,
+  isTokenIssuedBeforePasswordReset,
+} = require("./src/utils/forceReset/sessionCheck");
 
 let io;
 
@@ -42,12 +46,21 @@ module.exports = {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
         const user = await User.findById(decoded.id).select(
-          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion",
+          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion passwordChangedAt",
         );
 
         if (!user) {
           const err = new Error("User not found");
           err.code = "USER_NOT_FOUND";
+          return next(err);
+        }
+
+        // ── Admin force reset (same rule as authMiddleware.protect) ──────────
+        if (isTokenIssuedBeforePasswordReset(decoded, user)) {
+          const err = new Error("Password reset required");
+          err.code = PASSWORD_RESET_REQUIRED;
+          // Socket.IO only sends message + data to the client
+          err.data = { code: PASSWORD_RESET_REQUIRED };
           return next(err);
         }
 

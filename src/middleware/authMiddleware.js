@@ -1,6 +1,11 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const { sendError } = require("../utils/response");
+const {
+  PASSWORD_RESET_REQUIRED,
+  PASSWORD_RESET_REQUIRED_MSG,
+  isTokenIssuedBeforePasswordReset,
+} = require("../utils/forceReset/sessionCheck");
 
 const protect = async (req, res, next) => {
   let token;
@@ -20,6 +25,15 @@ const protect = async (req, res, next) => {
         return res.status(401).json({
           code: "USER_NOT_FOUND",
           message: "Not authorized, user not found",
+        });
+      }
+
+      // ── Admin force reset: every token issued before it is dead (all
+      // platforms). Same check in the socket handshake (socket.js).
+      if (isTokenIssuedBeforePasswordReset(decoded, user)) {
+        return res.status(401).json({
+          code: PASSWORD_RESET_REQUIRED,
+          message: PASSWORD_RESET_REQUIRED_MSG,
         });
       }
 
