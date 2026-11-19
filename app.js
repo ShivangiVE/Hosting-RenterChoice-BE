@@ -62,6 +62,9 @@ app.use(express.json());
 
 // Production
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+// S3 mode: anything not on local disk → 302 to a short-lived signed S3 URL
+const { s3UploadsRedirect } = require("./src/utils/storageService");
+if (s3UploadsRedirect) app.use("/uploads", s3UploadsRedirect);
 
 app.get("/", (req, res) => {
   res.send("API is working");
