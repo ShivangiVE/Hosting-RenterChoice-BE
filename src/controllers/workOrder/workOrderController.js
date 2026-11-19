@@ -141,10 +141,6 @@ exports.createWorkOrder = async (req, res) => {
     }
     if (dueDate) validateFutureOrTodayDate(dueDate, "Due date");
 
-    const fileUrl = req.file
-      ? `/uploads/Repair/workOrders/${req.file.filename}`
-      : null;
-
     const normalizeStatus = (status) => {
       if (!status) return "open";
       const s = status.toLowerCase();
@@ -192,13 +188,19 @@ exports.createWorkOrder = async (req, res) => {
         vendorResponses,
         keyIssued: keyIssued || false,
         dueDate,
-        fileUrl,
+        fileUrl: null,
         status: normalizeStatus(req.body.status),
         dynamicStatus: defaultStatus._id,
         createdBy: req.user._id,
       },
       {
         sequenceName: "workOrder",
+        // Upload only once the work order is valid (no orphan files)
+        afterValidate: async (doc) => {
+          if (req.file) {
+            doc.fileUrl = await uploadFile(req.file, "uploads/Repair/workOrders");
+          }
+        },
         assignNumber: (doc, seq) => {
           doc.workOrderNumber = `WO #${seq.toString().padStart(4, "0")}`;
         },
@@ -2003,7 +2005,7 @@ exports.markWorkOrderCompleted = async (req, res) => {
         const file = req.files[i];
         const metadata = invoiceMeta[i] || {};
         const fileType = getFileType(file.mimetype);
-        const invoiceUrl = await uploadFile(file, "uploads/invoices");
+        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders");
 
         await Document.create({
           fileName: metadata.fileName || file.originalname,
@@ -2185,7 +2187,7 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       const metadata = invoiceMeta[i] || {};
 
       const fileType = getFileType(file.mimetype);
-      const invoiceUrl = await uploadFile(file, "uploads/documents");
+      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices");
 
       await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -4413,10 +4415,6 @@ exports.updateServiceAgreement = async (req, res) => {
 
     if (req.body.removeExistingFile === "true") {
       updateData.fileUrl = null;
-    }
-
-    if (req.file) {
-      updateData.fileUrl = `/uploads/Repair/serviceAgreements/${req.file.filename}`;
     }
 
     const serviceAgreement = await ServiceAgreement.findById(id);

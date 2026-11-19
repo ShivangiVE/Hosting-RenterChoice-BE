@@ -726,16 +726,18 @@ exports.uploadProfileImage = async (req, res) => {
       return sendError(res, "User not found", 404);
     }
 
-    // Delete old avatar if exists
-    if (user.profileImage) {
-      await deleteFile(user.profileImage);
-    }
+    const previousImage = user.profileImage;
 
-    // Upload new avatar
+    // Upload new avatar first, so a failed upload keeps the old one
     const imageUrl = await uploadFile(req.file, "uploads/avatars");
 
     user.profileImage = imageUrl;
     await user.save();
+
+    // Remove the replaced avatar only after the user points at the new one
+    if (previousImage && previousImage !== imageUrl) {
+      await deleteFile(previousImage);
+    }
 
     return sendSuccess(res, "Profile image updated", {
       profileImage: imageUrl,

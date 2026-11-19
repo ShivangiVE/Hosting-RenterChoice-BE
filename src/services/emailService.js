@@ -1,28 +1,13 @@
-const nodemailer = require("nodemailer");
-const User = require("../models/User");
 const { INVITE_TTL_DAYS } = require("../utils/inviteToken");
 
-// Nodemailer transporter
-const transporter = nodemailer.createTransport({
-  service: "Gmail",
-  // Reuse authenticated SMTP connections instead of reconnecting per email
-  pool: true,
-  maxConnections: 3,
-  // Fail fast instead of hanging requests on a stuck SMTP server
-  connectionTimeout: 10000,
-  greetingTimeout: 10000,
-  socketTimeout: 20000,
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
-});
+// Pooled transporter + sender, chosen by EMAIL_PROVIDER (gmail | ses | smtp)
+const { transporter, from } = require("./email/transport");
 
 // Base email sender function
 const sendEmail = async (to, subject, text, html) => {
   try {
     const mailOptions = {
-      from: `"Renters Choice" <${process.env.EMAIL_USER}>`,
+      from,
       to,
       subject,
       text,
