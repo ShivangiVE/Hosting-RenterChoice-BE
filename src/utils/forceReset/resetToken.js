@@ -2,7 +2,8 @@ const crypto = require("crypto");
 const { hashToken } = require("../inviteToken");
 
 const DEFAULT_TTL_HOURS = 72;
-const DEFAULT_RESET_PATH = "/reset-password";
+// FE route for the reset-link page (/reset-password is the FE's OTP page)
+const DEFAULT_RESET_PATH = "/password-reset";
 
 const getResetTokenTtlHours = () => {
   const n = Number.parseInt(process.env.FORCE_RESET_TOKEN_TTL_HOURS, 10);

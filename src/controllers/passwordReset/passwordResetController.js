@@ -105,7 +105,7 @@ exports.resendResetLink = async (req, res) => {
   return sendSuccess(res, RESEND_MSG);
 };
 
-// POST /api/auth/password-reset/validate  { token }  → { name }
+// POST /api/auth/password-reset/validate  { token }  → { name, role }
 exports.validateResetToken = async (req, res) => {
   try {
     const token = String(req.body?.token || "");
@@ -118,11 +118,14 @@ exports.validateResetToken = async (req, res) => {
       resetTokenExpires: { $gt: new Date() },
       isActive: true,
     })
-      .select("preferredName technicianName")
+      .select("preferredName technicianName role")
       .lean();
     if (!user) return sendError(res, INVALID_LINK_MSG, 400, INVALID_LINK);
 
-    return sendSuccess(res, "Reset link is valid", { name: displayName(user) });
+    return sendSuccess(res, "Reset link is valid", {
+      name: displayName(user),
+      role: user.role,
+    });
   } catch (err) {
     logError("validate", err);
     return sendError(res, "Failed to validate the reset link", 500);

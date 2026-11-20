@@ -176,14 +176,17 @@ const validateBuildingNumbers = (data) =>
 // create buildings
 exports.createBuilding = async (req, res) => {
   try {
+    // Optional: without an active building template only the core checks run
     const template = await FormTemplate.findOne({
       formType: "building",
       isActive: true,
     });
-    if (!template)
-      return sendError(res, "Building form template not found", 404);
 
     const formData = req.body;
+
+    if (!formData.portfolio) {
+      return sendError(res, "Portfolio is required", 400);
+    }
 
     if (formData.portfolio) {
       const check = await findActivePortfolioOrError(formData.portfolio);
@@ -218,7 +221,7 @@ exports.createBuilding = async (req, res) => {
     if (numberErrors.length)
       return sendError(res, numberErrors.join(", "), 400);
 
-    const errors = validateAgainstTemplate(template, formData);
+    const errors = template ? validateAgainstTemplate(template, formData) : [];
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     const doc = await saveSubmission("building", formData, req.user._id);
@@ -587,12 +590,11 @@ exports.updateBuilding = async (req, res) => {
       }
     });
 
+    // Optional: without an active building template only the core checks run
     const template = await FormTemplate.findOne({
       formType: "building",
       isActive: true,
     });
-    if (!template)
-      return sendError(res, "Building form template not found", 404);
 
     if (formData.isMultiUnit !== undefined) {
       const nextIsMultiUnit = normalizeBoolean(formData.isMultiUnit);
@@ -629,7 +631,7 @@ exports.updateBuilding = async (req, res) => {
       );
     }
 
-    const errors = validateAgainstTemplate(template, formData);
+    const errors = template ? validateAgainstTemplate(template, formData) : [];
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     // Validate inspection data if provided
@@ -721,6 +723,13 @@ exports.bulkUpdateBuildings = async (req, res) => {
 
     const results = [];
 
+    // Fetched once; optional: without an active building template only the
+    // core checks run
+    const template = await FormTemplate.findOne({
+      formType: "building",
+      isActive: true,
+    });
+
     for (const update of updates) {
       const { id, ...formData } = update;
 
@@ -730,22 +739,15 @@ exports.bulkUpdateBuildings = async (req, res) => {
         continue;
       }
 
-      // fetch template once per building (kept here, since template may differ by type)
-      const template = await FormTemplate.findOne({
-        formType: "building",
-        isActive: true,
-      });
-      if (!template) {
-        results.push({ id, success: false, message: "Template not found" });
-        continue;
-      }
       const mergedData = {
         ...(building.formData?.toObject?.() || building.formData),
         ...formData,
       };
 
       // validate merged data
-      const errors = validateAgainstTemplate(template, mergedData);
+      const errors = template
+        ? validateAgainstTemplate(template, mergedData)
+        : [];
       if (errors.length) {
         results.push({ id, success: false, message: errors.join(", ") });
         continue;

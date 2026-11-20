@@ -306,14 +306,26 @@ If you didn't request this, you can ignore this email — your password won't ch
 };
 
 // Admin force reset / reset link — single-use link, valid expiresInHours (72)
-const sendForceResetEmail = async ({ to, name, link, expiresInHours = 72 }) => {
+// required: false → admin sent a link only; the current password still works
+const sendForceResetEmail = async ({
+  to,
+  name,
+  link,
+  expiresInHours = 72,
+  required = true,
+}) => {
   const hours = Number(expiresInHours) || 72;
-  const subject = "Action required: set a new Renters Choice password";
+  const subject = required
+    ? "Action required: set a new Renters Choice password"
+    : "Set a new Renters Choice password";
+  const intro = required
+    ? "For security reasons, you need to set a new password for your Renters Choice account before you can sign in again."
+    : "Your administrator has sent you a link to set a new password for your Renters Choice account. Your current password keeps working until you change it.";
 
   const text = `
 Hi ${name || "there"},
 
-For security reasons, you need to set a new password for your Renters Choice account before you can sign in again.
+${intro}
 
 Set your new password using the link below (valid for ${hours} hours, can be used once):
 ${link}
@@ -325,7 +337,7 @@ If you have any questions, contact your administrator.
   const html = `
     <div style="font-family:Arial,sans-serif;font-size:15px;color:#282932;line-height:1.5">
       <p>Hi ${escapeHtml(name || "there")},</p>
-      <p>For security reasons, you need to set a new password for your Renters Choice account before you can sign in again.</p>
+      <p>${escapeHtml(intro)}</p>
       <p style="margin:24px 0">
         <a href="${escapeHtml(link)}"
            style="background:#018898;color:#ffffff;padding:12px 24px;border-radius:24px;text-decoration:none;font-weight:600">

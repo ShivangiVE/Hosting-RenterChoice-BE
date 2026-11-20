@@ -10,6 +10,7 @@ const AUDIT_ENTITY_TYPES = [
   "company",
   "settings",
   "account",
+  "force_reset_run",
 ];
 
 // Every action the app logs
@@ -26,6 +27,9 @@ const AUDIT_ACTIONS = [
   // access
   "impersonated",
   "password_reset_completed",
+  "force_reset_executed",
+  "force_reset_user",
+  "reset_link_sent",
   // company payment info (E-Pay)
   "payment_info_updated",
   "payment_info_revealed",
