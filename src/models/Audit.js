@@ -88,6 +88,18 @@ const auditSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Context resolved after save (auditService enrichAndEmit) — which
+    // building / portfolio this row belongs to at the moment it was written
+    buildingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
+    portfolioId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Portfolio",
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -97,6 +109,8 @@ const auditSchema = new mongoose.Schema(
 // Index for faster queries
 auditSchema.index({ entityType: 1, entityId: 1, timestamp: -1 });
 auditSchema.index({ timestamp: -1 });
+auditSchema.index({ buildingId: 1, timestamp: -1 });
+auditSchema.index({ portfolioId: 1, timestamp: -1 });
 
 const Audit = mongoose.model("Audit", auditSchema);
 

@@ -1,4 +1,9 @@
 const Audit = require("../models/Audit");
+const User = require("../models/User");
+const { redactChanges } = require("./audit/redact");
+const { resolveAuditContext } = require("./audit/auditContext");
+const { logAuditError } = require("./audit/safeLog");
+const { buildChangeSummary } = require("./audit/changeSummary");
 
 
 const LEGACY_ACTIONS = {
@@ -32,18 +37,91 @@ const normalizeEntry = (entry = {}) => {
   };
 };
 
+// Detached (never awaited by callers): resolve building/portfolio context,
+// store it on the row, then push "audit:new" to the matching rooms.
+// Runs on the next tick so awaited callers keep their current timing.
+const enrichAndEmit = (audit) => {
+  setImmediate(async () => {
+    try {
+      const { buildingId, portfolioId } = await resolveAuditContext(
+        audit.entityType,
+        audit.entityId,
+      );
+      if (!buildingId && !portfolioId) return;
+
+      await Audit.updateOne(
+        { _id: audit._id },
+        { $set: { buildingId, portfolioId } },
+      );
+
+      let io;
+      try {
+        io = require("../../socket").getIO();
+      } catch {
+        return; // socket not initialised (e.g. standalone script)
+      }
+
+      const rooms = [];
+      if (buildingId) rooms.push(`building:${buildingId}`);
+      if (portfolioId) rooms.push(`portfolio:${portfolioId}`);
+
+      let performedBy = null;
+      if (audit.performedBy) {
+        const user = await User.findById(audit.performedBy)
+          .select("preferredName")
+          .lean();
+        performedBy = {
+          _id: audit.performedBy,
+          preferredName: user?.preferredName || null,
+        };
+      }
+
+      // From the redacted changes already saved; never fails the emit
+      const summary = await buildChangeSummary(audit.changes, {
+        entityType: audit.entityType,
+      });
+
+      io.to(rooms).emit("audit:new", {
+        _id: audit._id,
+        entityType: audit.entityType,
+        entityId: audit.entityId,
+        action: audit.action,
+        actionDetails: audit.actionDetails,
+        summary,
+        performedBy,
+        performedByType: audit.performedByType,
+        buildingId,
+        portfolioId,
+        timestamp: audit.timestamp,
+      });
+    } catch (err) {
+      logAuditError("enrich/emit failed", err);
+    }
+  });
+};
+
 class AuditService {
   static async logActivity(entry) {
     try {
+      const normalized = normalizeEntry(entry);
+      normalized.changes = redactChanges(normalized.changes);
+
       const audit = new Audit({
-        ...normalizeEntry(entry),
+        ...normalized,
         timestamp: new Date(),
       });
 
       await audit.save();
+
+      try {
+        enrichAndEmit(audit);
+      } catch (err) {
+        logAuditError("enrich/emit schedule failed", err);
+      }
+
       return audit;
     } catch (error) {
-      console.error("Audit logging failed:", error);
+      logAuditError("logging failed", error);
       // Don't throw error to avoid breaking main functionality
     }
   }
