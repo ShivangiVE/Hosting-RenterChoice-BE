@@ -157,6 +157,7 @@ exports.uploadDocuments = async (req, res) => {
 
       uploadedDocuments.push(document);
     }
+    if (building || portfolio) AuditService.logMany(uploadedDocuments.map((d) => ({ entityType: "document", entityId: d._id, action: "uploaded", actionDetails: `Document "${d.fileName}" uploaded`, buildingId: building || null, portfolioId: portfolio || null, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return sendSuccess(
       res,
@@ -911,6 +912,7 @@ exports.updateDocument = async (req, res) => {
     if (description !== undefined) document.description = description.trim();
 
     await document.save();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "updated", actionDetails: `Document "${document.fileName}" updated`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate updated document
     await document.populate([
@@ -956,6 +958,7 @@ exports.deleteDocument = async (req, res) => {
 
     await deleteFile(document.fileUrl);
     await document.deleteOne();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "deleted", actionDetails: `Document "${document.fileName}" deleted`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Document deleted successfully");
   } catch (err) {

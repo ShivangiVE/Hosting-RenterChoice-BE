@@ -11,6 +11,11 @@ const AUDIT_ENTITY_TYPES = [
   "settings",
   "account",
   "force_reset_run",
+  "work_order",
+  "service_agreement",
+  "inspection_request",
+  "note",
+  "document",
 ];
 
 // Every action the app logs
@@ -39,6 +44,14 @@ const AUDIT_ACTIONS = [
   "payment_info_change_approved",
   "payment_info_change_rejected",
   "proposed_payment_info_revealed",
+  "status_changed",
+  "assigned",
+  "accepted",
+  "declined",
+  "completed",
+  "closed",
+  "reopened",
+  "uploaded",
 ];
 
 const auditSchema = new mongoose.Schema(
@@ -88,6 +101,18 @@ const auditSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Context resolved after save (auditService enrichAndEmit) — which
+    // building / portfolio this row belongs to at the moment it was written
+    buildingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
+    portfolioId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Portfolio",
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -97,6 +122,8 @@ const auditSchema = new mongoose.Schema(
 // Index for faster queries
 auditSchema.index({ entityType: 1, entityId: 1, timestamp: -1 });
 auditSchema.index({ timestamp: -1 });
+auditSchema.index({ buildingId: 1, timestamp: -1 });
+auditSchema.index({ portfolioId: 1, timestamp: -1 });
 
 const Audit = mongoose.model("Audit", auditSchema);
 

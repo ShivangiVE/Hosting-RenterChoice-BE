@@ -6,6 +6,7 @@ const {
   cycleNumberToLetters,
 } = require("../utils/serviceAgreementNumbering");
 const { notifyInternalUsers } = require("./internalNotificationService");
+const AuditService = require("./auditService");
 
 
 /**
@@ -89,6 +90,7 @@ async function createNextCycle(previousSA) {
   previousSA.nextCycleCreated = true;
   previousSA.nextCycleId = nextCycle._id;
   await previousSA.save();
+  AuditService.logActivity({ entityType: "service_agreement", entityId: nextCycle._id, action: "created", actionDetails: `Service agreement ${serviceAgreementNumber} auto-created for the next ${previousSA.recurringSchedule} cycle (starts ${startDate.toISOString().slice(0, 10)})`, buildingId: previousSA.building }).catch(() => {});
 
   // Initial alert — 1 month before the new cycle's start date, per the
   // client. Team-wide, since no vendor is assigned yet to notify instead.

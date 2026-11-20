@@ -9,6 +9,7 @@ const {
   PASSWORD_RESET_REQUIRED,
   isTokenIssuedBeforePasswordReset,
 } = require("./src/utils/forceReset/sessionCheck");
+const { registerAuditRoomHandlers } = require("./src/sockets/auditRooms");
 
 let io;
 
@@ -149,6 +150,8 @@ module.exports = {
         if (!workOrderId) return;
         socket.join(`workorder:${workOrderId}`);
       });
+
+      registerAuditRoomHandlers(socket);
 
       // JOIN CONVERSATION ROOM
       socket.on("join_conversation", (conversationId) => {
