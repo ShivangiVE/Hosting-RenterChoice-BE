@@ -7,6 +7,7 @@ const Contact = require("../../models/ContactCards/Contact");
 const WorkOrder = require("../../models/WorkOrder");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const AuditService = require("../../services/auditService");
+const { diffFormDoc } = require("../../services/audit/diffFields");
 const { generateAccountNumber } = require("../../utils/generateAccountNumber");
 const {
   invalidateSessionsForOwnersWithNoActivePortfolio,
@@ -225,6 +226,7 @@ exports.createBuilding = async (req, res) => {
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     const doc = await saveSubmission("building", formData, req.user._id);
+    AuditService.logActivity({ entityType: "building", entityId: doc._id, action: "created", actionDetails: `Building ${doc.buildingAbbreviation || doc.formData?.address || doc._id} created`, buildingId: doc._id, portfolioId: doc.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     return sendSuccess(res, "Building created", { building: doc }, 201);
   } catch (err) {
     return sendError(res, err.message || "Failed to create building", 500);
@@ -722,6 +724,7 @@ exports.bulkUpdateBuildings = async (req, res) => {
     }
 
     const results = [];
+    const auditEntries = [];
 
     // Fetched once; optional: without an active building template only the
     // core checks run
@@ -753,6 +756,7 @@ exports.bulkUpdateBuildings = async (req, res) => {
         continue;
       }
 
+      const auditChanges = diffFormDoc(building, formData, Object.keys(formData));
       // Apply updates to top-level fields
       if (formData.buildingAbbreviation !== undefined) {
         building.buildingAbbreviation = formData.buildingAbbreviation;
@@ -770,9 +774,11 @@ exports.bulkUpdateBuildings = async (req, res) => {
       building.formData = mergedData;
 
       await building.save();
+      auditEntries.push({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Building ${building.buildingAbbreviation || building.formData?.address || building._id} updated (bulk)`, changes: auditChanges, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") });
 
       results.push({ id, success: true, building });
     }
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk update completed", { results });
   } catch (err) {
@@ -804,6 +810,7 @@ exports.deleteBuilding = async (req, res) => {
     }
 
     await building.deleteOne();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "deleted", actionDetails: `${building.parentBuilding ? `Unit ${building.unitNumber}` : `Building ${building.buildingAbbreviation || building.formData?.address || building._id}`} deleted`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building deleted successfully");
   } catch (err) {
@@ -941,6 +948,7 @@ exports.updateBuildingInspection = async (req, res) => {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
+            AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "completed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} completed (inspection form filled)`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
           }
         }
       } else {
@@ -951,6 +959,7 @@ exports.updateBuildingInspection = async (req, res) => {
     }
 
     await building.save();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Inspection form updated for ${building.buildingAbbreviation || building.formData?.address || "building"}`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building inspection data updated successfully", {
       building,
@@ -1009,6 +1018,7 @@ exports.updateBuildingMarketing = async (req, res) => {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
+            AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "completed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} completed (marketing form filled)`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
           }
         }
       } else {
@@ -1019,6 +1029,7 @@ exports.updateBuildingMarketing = async (req, res) => {
     }
 
     await building.save();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Marketing form updated for ${building.buildingAbbreviation || building.formData?.address || "building"}`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building marketing data updated successfully", {
       building,
@@ -1114,6 +1125,7 @@ exports.createPortfolio = async (req, res) => {
       owners: validOwners,
       createdBy: req.user._id,
     });
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "created", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} (${portfolio.portfolioName}) created${validOwners.length ? ` with ${validOwners.length} owner(s)` : ""}`, portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     notifyAttachedOwners(portfolio._id, validOwners);
 
@@ -1412,6 +1424,7 @@ exports.updatePortfolio = async (req, res) => {
     const errors = validateAgainstTemplate(template, portfolioData);
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
+    const auditBefore = portfolio.toObject();
     const ownersBefore = new Set(portfolio.owners.map(String));
 
     // Validate and update owners if provided
@@ -1437,6 +1450,7 @@ exports.updatePortfolio = async (req, res) => {
     portfolio.formData = { ...portfolio.formData, ...portfolioData };
 
     await portfolio.save();
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} updated`, changes: diffFormDoc(auditBefore, portfolio, [...Object.keys(portfolioData), ...(ownerIds ? ["owners"] : [])]), portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     notifyAttachedOwners(
       portfolio._id,
@@ -1465,6 +1479,7 @@ exports.bulkUpdatePortfolios = async (req, res) => {
     }
 
     const results = [];
+    const auditEntries = [];
 
     for (const update of updates) {
       const { id, ...formData } = update;
@@ -1495,6 +1510,7 @@ exports.bulkUpdatePortfolios = async (req, res) => {
         continue;
       }
 
+      const auditBefore = portfolio.toObject();
       // Apply updates
       if (formData.portfolioName !== undefined)
         portfolio.portfolioName = formData.portfolioName;
@@ -1504,9 +1520,11 @@ exports.bulkUpdatePortfolios = async (req, res) => {
       portfolio.formData = mergedData;
 
       await portfolio.save();
+      auditEntries.push({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} updated (bulk)`, changes: diffFormDoc(auditBefore, portfolio, Object.keys(formData)), portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") });
 
       results.push({ id, success: true, portfolio });
     }
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk update completed", { results });
   } catch (err) {
@@ -1621,6 +1639,7 @@ exports.deletePortfolio = async (req, res) => {
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
 
     await portfolio.deleteOne();
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "deleted", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} deleted`, portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Portfolio deleted successfully");
   } catch (err) {
@@ -2227,6 +2246,7 @@ exports.removeOwnerFromPortfolio = async (req, res) => {
     ).populate("owners", "preferredName email");
 
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Owner removed from portfolio ${portfolio.portfolioAbbreviation}`, changes: [{ field: "owners", oldValue: [ownerId], newValue: null }], portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Owner removed from portfolio", { portfolio });
   } catch (err) {

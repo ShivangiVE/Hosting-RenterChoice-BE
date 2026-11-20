@@ -11,6 +11,11 @@ const AUDIT_ENTITY_TYPES = [
   "settings",
   "account",
   "force_reset_run",
+  "work_order",
+  "service_agreement",
+  "inspection_request",
+  "note",
+  "document",
 ];
 
 // Every action the app logs
@@ -39,6 +44,14 @@ const AUDIT_ACTIONS = [
   "payment_info_change_approved",
   "payment_info_change_rejected",
   "proposed_payment_info_revealed",
+  "status_changed",
+  "assigned",
+  "accepted",
+  "declined",
+  "completed",
+  "closed",
+  "reopened",
+  "uploaded",
 ];
 
 const auditSchema = new mongoose.Schema(

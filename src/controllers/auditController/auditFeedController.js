@@ -1,4 +1,6 @@
 const Audit = require("../../models/Audit");
+const Building = require("../../models/Building");
+const { buildingLabel } = require("../../services/audit/auditContext");
 const { sendSuccess, sendError } = require("../../utils/response");
 const {
   LIVE_AUDIT_ENTITY_TYPES,
@@ -7,6 +9,10 @@ const {
 } = require("../../services/audit/auditScope");
 const { logAuditError } = require("../../services/audit/safeLog");
 const { buildChangeSummary } = require("../../services/audit/changeSummary");
+const {
+  toPerformedBy,
+  AUDIT_USER_FIELDS,
+} = require("../../services/audit/displayName");
 
 const PAGE_SIZES = [10, 25, 50, 100];
 const DEFAULT_LIMIT = 10;
@@ -75,9 +81,9 @@ exports.getAudits = async (req, res) => {
     const [rows, total] = await Promise.all([
       Audit.find(filter)
         .select(
-          "timestamp action actionDetails entityType entityId performedBy performedByType changes",
+          "timestamp action actionDetails entityType entityId performedBy performedByType changes buildingId",
         )
-        .populate("performedBy", "preferredName")
+        .populate("performedBy", AUDIT_USER_FIELDS)
         .sort({ timestamp: -1 })
         .skip((pageNum - 1) * limitNum)
         .limit(limitNum)
@@ -92,6 +98,18 @@ exports.getAudits = async (req, res) => {
       ),
     );
 
+    // One batched Building lookup per page for the building label
+    const pageBuildingIds = [
+      ...new Set(rows.map((a) => a.buildingId).filter(Boolean).map(String)),
+    ];
+    const labelById = new Map();
+    if (pageBuildingIds.length) {
+      const buildings = await Building.find({ _id: { $in: pageBuildingIds } })
+        .select("buildingAbbreviation formData.address")
+        .lean();
+      buildings.forEach((b) => labelById.set(String(b._id), buildingLabel(b)));
+    }
+
     const audits = rows.map((a, i) => ({
       _id: a._id,
       timestamp: a.timestamp,
@@ -100,8 +118,11 @@ exports.getAudits = async (req, res) => {
       summary: summaries[i],
       entityType: a.entityType,
       entityId: a.entityId,
+      building: a.buildingId
+        ? { _id: a.buildingId, label: labelById.get(String(a.buildingId)) || null }
+        : null,
       performedBy: a.performedBy
-        ? { _id: a.performedBy._id, preferredName: a.performedBy.preferredName }
+        ? toPerformedBy(a.performedBy._id, a.performedBy)
         : null,
       performedByType: a.performedByType || "user",
     }));

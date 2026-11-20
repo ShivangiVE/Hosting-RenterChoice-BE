@@ -61,6 +61,8 @@ const {
   scheduleInvoiceVendorReminder,
   scheduleKeyReturnReminder,
 } = require("../../services/workOrderReminderService");
+const AuditService = require("../../services/auditService");
+const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
 
 /** First Mongoose validation message, for a clean 400 response. */
 const firstValidationMessage = (err) =>
@@ -206,6 +208,7 @@ exports.createWorkOrder = async (req, res) => {
         },
       },
     );
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "created", actionDetails: `Work order ${workOrder.workOrderNumber} created (${workOrder.category}${assignmentType === "unassigned" ? ", unassigned" : ""})`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(res, "Work order created successfully", { workOrder }, 201);
 
@@ -816,6 +819,9 @@ exports.getVendorEntities = async (req, res) => {
       },
       { path: "dynamicStatus", select: "name" },
     ]);
+    // WO category is stored as a Category id string — resolve to its name (SA rows already store the name)
+    const woCategoryIds = [...new Set(populated.filter((e) => e.entityType === "WorkOrder" && mongoose.Types.ObjectId.isValid(e.category)).map((e) => String(e.category)))];
+    const categoryNameById = new Map(woCategoryIds.length ? (await Category.find({ _id: { $in: woCategoryIds } }).select("name").lean()).map((c) => [String(c._id), c.name]) : []);
 
     if (req.query.vendorResponse === "pending") {
       await Promise.all([
@@ -853,7 +859,7 @@ exports.getVendorEntities = async (req, res) => {
       const dyn = entity.dynamicStatus?.name || "";
       const canEditStatus =
         entity.status === "open" && !["Completed", "Declined"].includes(dyn);
-      return { ...entity, canEditStatus };
+      return { ...entity, category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
     });
 
     return sendSuccess(res, "Vendor entities fetched", {
@@ -1183,6 +1189,7 @@ exports.updateWorkOrder = async (req, res) => {
       })
         .populate("dynamicStatus", "name description")
         .populate("assignedCompany", "companyName");
+      AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "assigned", actionDetails: `Work order ${workOrder.workOrderNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       // Fire-and-forget notify — same helper already used at create time
       notifyVendorAssigned(updated, vendorIds).catch(console.error);
@@ -1200,6 +1207,7 @@ exports.updateWorkOrder = async (req, res) => {
       new: true,
       runValidators: true,
     }).populate("dynamicStatus", "name description");
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "updated", actionDetails: `Work order ${workOrder.workOrderNumber} updated`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order updated successfully", {
       workOrder: updated,
@@ -1222,6 +1230,7 @@ exports.updateWorkOrderStatus = async (req, res) => {
     );
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "status_changed", actionDetails: `Work order ${workOrder.workOrderNumber} status set to ${status}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order status updated successfully", {
       workOrder,
@@ -1259,6 +1268,7 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
       wo.vendorResponse = "accepted";
       wo.acceptedAt = new Date();
       await wo.save();
+      AuditService.logActivity({ entityType: "work_order", entityId: wo._id, action: "accepted", actionDetails: `Work order ${wo.workOrderNumber} accepted by vendor`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveAcceptDeclineReminder(wo._id, vendorId);
       await scheduleTenantContactReminder(wo);
       await resolveNotificationsForEntity(
@@ -1316,6 +1326,7 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
         409,
       );
     }
+    AuditService.logActivity({ entityType: "work_order", entityId: claimed._id, action: "accepted", actionDetails: `Work order ${claimed.workOrderNumber} accepted by vendor`, buildingId: claimed.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Mark everyone else invited as "superseded" and stop their reminders
     const otherVendorIds = claimed.vendorResponses
@@ -1396,6 +1407,7 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       wo.declinedDate = new Date();
       wo.status = "open";
       await wo.save();
+      AuditService.logActivity({ entityType: "work_order", entityId: wo._id, action: "declined", actionDetails: `Work order ${wo.workOrderNumber} declined by vendor`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveAcceptDeclineReminder(wo._id, vendorId);
       await resolveNotificationsForEntity(
         wo._id,
@@ -1442,6 +1454,7 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
     );
+    AuditService.logActivity({ entityType: "work_order", entityId: updated._id, action: "declined", actionDetails: `Work order ${updated.workOrderNumber} ${allDeclined ? "declined by all invited vendors" : "declined by one invited vendor"}`, buildingId: updated.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     if (allDeclined) {
       updated.vendorResponse = "declined";
       updated.dynamicStatus = declinedStatus._id;
@@ -1550,6 +1563,7 @@ exports.vendorUpdateWorkOrder = async (req, res) => {
     }
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "status_changed", actionDetails: `Work order ${workOrder.workOrderNumber} status updated by vendor`, changes: newStatus ? [{ field: "dynamicStatus", oldValue: previousStatusName || null, newValue: newStatus.name }] : [], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     if (updates.dynamicStatus) {
       await applyDynamicStatusChangeSideEffects(workOrder, previousStatusName);
@@ -1638,6 +1652,7 @@ exports.vendorBulkUpdateWorkOrderStatus = async (req, res) => {
       updateFields.status = "open";
     }
     await WorkOrder.updateMany({ _id: { $in: ids } }, { $set: updateFields });
+    AuditService.logMany(workOrders.map((wo) => ({ entityType: "work_order", entityId: wo._id, action: "status_changed", actionDetails: `Work order ${wo.workOrderNumber} status set to ${statusExists.name} (bulk)`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     await Promise.all(
       workOrders.map(async (wo) => {
@@ -2094,6 +2109,7 @@ exports.markWorkOrderCompleted = async (req, res) => {
     });
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "completed", actionDetails: `Work order ${workOrder.workOrderNumber} marked completed${invoiceOption === "upload_now" ? " with invoice" : invoiceOption === "upload_later" ? ", invoice to follow" : ""}${note ? " (completion note added)" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "WORK_ORDER_COMPLETED",
@@ -2210,6 +2226,7 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
     });
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber} (${req.files.length} file(s))`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "INVOICE_UPLOADED",
@@ -2585,6 +2602,7 @@ exports.deleteWorkOrder = async (req, res) => {
     await cancelAllReminders(workOrder._id);
 
     await WorkOrder.findByIdAndDelete(id);
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "deleted", actionDetails: `Work order ${workOrder.workOrderNumber} deleted`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order deleted successfully");
   } catch (err) {
@@ -2606,6 +2624,7 @@ exports.bulkDeleteWorkOrders = async (req, res) => {
     }
 
     const result = await WorkOrder.deleteMany({ _id: { $in: ids } });
+    AuditService.logMany(workOrders.map((wo) => ({ entityType: "work_order", entityId: wo._id, action: "deleted", actionDetails: `Work order ${wo.workOrderNumber} deleted (bulk)`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
       `${result.deletedCount} work orders deleted successfully`,
@@ -2658,6 +2677,7 @@ exports.closeWorkOrder = async (req, res) => {
     }
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "closed", actionDetails: `Work order ${workOrder.workOrderNumber} closed${comments ? " with comments" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     res.json({
       success: true,
@@ -2693,6 +2713,7 @@ exports.reopenWorkOrder = async (req, res) => {
     workOrder.completeDate = null;
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "reopened", actionDetails: `Work order ${workOrder.workOrderNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "open" }], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order reopened successfully", {
       workOrder,
@@ -2723,6 +2744,7 @@ exports.bulkCloseWorkOrders = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(ids.map((woId) => ({ entityType: "work_order", entityId: woId, action: "closed", actionDetails: "Work order closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -2826,6 +2848,7 @@ exports.reassignWorkOrder = async (req, res) => {
     workOrder.reassignedBy = req.user._id;
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "assigned", actionDetails: `Work order ${workOrder.workOrderNumber} reassigned to a ${targetType === "vendor" ? "vendor" : "vendor company"}`, changes: [{ field: targetType === "vendor" ? "vendor" : "assignedCompany", oldValue: null, newValue: assignTo }], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     await notifyVendorAssigned(workOrder, vendorIdsToNotify);
 
     const populated = await WorkOrder.findById(id)
@@ -2883,6 +2906,7 @@ exports.createInspectionRequest = async (req, res) => {
         },
       },
     );
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "created", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} (${inspectionRequest.inspectionType}) created${assignedTo ? " and assigned" : ""}`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     //  Send response FIRST — never let notification delay it
     sendSuccess(
@@ -3262,6 +3286,7 @@ exports.updateInspectionRequest = async (req, res) => {
       updateData,
       { new: true, runValidators: true },
     );
+    AuditService.logActivity({ entityType: "inspection_request", entityId: oldRequest._id, action: assigneeChanged ? "assigned" : updateData.status && updateData.status !== oldRequest.status ? "status_changed" : "updated", actionDetails: `Inspection request ${oldRequest.inspectionNumber} updated`, changes: inspectionRequest ? diffFields(oldRequest, inspectionRequest, IR_AUDIT_FIELDS) : [], buildingId: inspectionRequest?.building || oldRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // STEP 4: Send response immediately
     sendSuccess(res, "Inspection request updated successfully", {
@@ -3351,6 +3376,7 @@ exports.closeInspectionRequest = async (req, res) => {
     if (comments) inspectionRequest.closingComments = comments;
 
     await inspectionRequest.save();
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "closed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} closed${comments ? " with comments" : ""}`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return res.json({
       success: true,
@@ -3384,6 +3410,7 @@ exports.bulkCloseInspectionRequests = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(ids.map((irId) => ({ entityType: "inspection_request", entityId: irId, action: "closed", actionDetails: "Inspection request closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -3427,6 +3454,7 @@ exports.reopenInspectionRequest = async (req, res) => {
     inspection.reopenedBy = req.user._id;
 
     await inspection.save();
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspection._id, action: "reopened", actionDetails: `Inspection request ${inspection.inspectionNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "pending" }], buildingId: inspection.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Inspection request reopened successfully", {
       inspectionRequest: inspection,
@@ -3448,6 +3476,7 @@ exports.deleteInspectionRequest = async (req, res) => {
 
     if (!inspectionRequest)
       return sendError(res, "Inspection request not found", 404);
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "deleted", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} deleted`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Inspection request deleted successfully", {
       inspectionRequest,
@@ -3472,7 +3501,9 @@ exports.bulkDeleteInspectionRequests = async (req, res) => {
       });
     }
 
+    const found = await InspectionRequest.find({ _id: { $in: ids } }).select("building inspectionNumber").lean().catch(() => []);
     const result = await InspectionRequest.deleteMany({ _id: { $in: ids } });
+    AuditService.logMany(found.map((ir) => ({ entityType: "inspection_request", entityId: ir._id, action: "deleted", actionDetails: `Inspection request ${ir.inspectionNumber} deleted (bulk)`, buildingId: ir.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -3601,6 +3632,7 @@ exports.createServiceAgreement = async (req, res) => {
         },
       },
     );
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "created", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} created (${serviceAgreement.category}${serviceAgreement.recurringSchedule ? `, ${serviceAgreement.recurringSchedule}` : ""})`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(
       res,
@@ -4011,6 +4043,7 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
       }
       sa.vendorResponse = "accepted";
       await sa.save();
+      AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "accepted", actionDetails: `Service agreement ${sa.serviceAgreementNumber} accepted by vendor`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveNotificationsForEntity(
         sa._id,
         "SERVICE_AGREEMENT_ASSIGNED",
@@ -4066,6 +4099,7 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
         409,
       );
     }
+    AuditService.logActivity({ entityType: "service_agreement", entityId: claimed._id, action: "accepted", actionDetails: `Service agreement ${claimed.serviceAgreementNumber} accepted by vendor`, buildingId: claimed.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     const otherVendorIds = claimed.vendorResponses
       .filter(
@@ -4142,6 +4176,7 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
       sa.vendorResponse = "declined";
       sa.declinedDate = new Date();
       await sa.save();
+      AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "declined", actionDetails: `Service agreement ${sa.serviceAgreementNumber} declined by vendor`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveNotificationsForEntity(
         sa._id,
         "SERVICE_AGREEMENT_ASSIGNED",
@@ -4189,6 +4224,7 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
     );
+    AuditService.logActivity({ entityType: "service_agreement", entityId: updated._id, action: "declined", actionDetails: `Service agreement ${updated.serviceAgreementNumber} ${allDeclined ? "declined by all invited vendors" : "declined by one invited vendor"}`, buildingId: updated.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     if (allDeclined) {
       updated.vendorResponse = "declined";
       updated.declinedDate = new Date();
@@ -4498,6 +4534,7 @@ exports.updateServiceAgreement = async (req, res) => {
         new: true,
         runValidators: true,
       }).populate("assignedCompany", "companyName");
+      AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "assigned", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       await Promise.all(
         vendorIds.map((vendorId) =>
@@ -4524,6 +4561,7 @@ exports.updateServiceAgreement = async (req, res) => {
       new: true,
       runValidators: true,
     });
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "updated", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} updated`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Service agreement updated successfully", {
       serviceAgreement: updated,
@@ -4545,6 +4583,7 @@ exports.deleteServiceAgreement = async (req, res) => {
 
     if (!serviceAgreement)
       return sendError(res, "Service agreement not found", 404);
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "deleted", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} deleted`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     if (serviceAgreement.fileUrl) await deleteFile(serviceAgreement.fileUrl);
 
@@ -4575,6 +4614,7 @@ exports.bulkDeleteServiceAgreements = async (req, res) => {
     }
 
     const result = await ServiceAgreement.deleteMany({ _id: { $in: ids } });
+    AuditService.logMany(agreements.map((sa) => ({ entityType: "service_agreement", entityId: sa._id, action: "deleted", actionDetails: `Service agreement ${sa.serviceAgreementNumber} deleted (bulk)`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
       `${result.deletedCount} service agreements deleted successfully`,
@@ -4608,6 +4648,7 @@ exports.closeServiceAgreement = async (req, res) => {
     }
 
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "closed", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} closed${comments ? " with comments" : ""}`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     res.json({
       success: true,
@@ -4641,6 +4682,7 @@ exports.bulkCloseServiceAgreements = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(ids.map((saId) => ({ entityType: "service_agreement", entityId: saId, action: "closed", actionDetails: "Service agreement closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -4684,6 +4726,7 @@ exports.reopenServiceAgreement = async (req, res) => {
     serviceAgreement.reopenedBy = req.user._id;
 
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "reopened", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "open" }], buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Service agreement reopened successfully", {
       serviceAgreement,
@@ -4764,6 +4807,7 @@ exports.reassignServiceAgreement = async (req, res) => {
     sa.awaitingCycleRouting = false;
 
     await sa.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "assigned", actionDetails: `Service agreement ${sa.serviceAgreementNumber} reassigned to a ${targetType === "vendor" ? "vendor" : "vendor company"}`, changes: [{ field: targetType === "vendor" ? "vendor" : "assignedCompany", oldValue: null, newValue: assignTo }], buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await Promise.all(
       vendorIdsToNotify.map((vendorId) =>

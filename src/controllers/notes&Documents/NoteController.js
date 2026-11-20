@@ -10,6 +10,7 @@ const {
   validateSourceRef,
   NOTE_SOURCE_TYPES,
 } = require("../../utils/noteSourceTypes");
+const AuditService = require("../../services/auditService");
 
 // Create Note
 exports.createNote = async (req, res) => {
@@ -91,6 +92,7 @@ exports.createNote = async (req, res) => {
       sourceId: sourceId || workOrder || undefined,
       createdBy: req.user._id,
     });
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "created", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" added`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate the created note with all details
     await note.populate([
@@ -149,6 +151,7 @@ exports.internalCreateNoteForWorkOrder = async (req, res) => {
       portfolio: workOrder.portfolio || null,
       createdBy: req.user._id,
     });
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "created", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" added to work order ${workOrder.workOrderNumber}`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate response
     await note.populate([
@@ -687,6 +690,7 @@ exports.updateNote = async (req, res) => {
     if (description) note.description = description.trim();
 
     await note.save();
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "updated", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" updated`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate updated note
     await note.populate([
@@ -721,6 +725,7 @@ exports.deleteNote = async (req, res) => {
     }
 
     await note.deleteOne();
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "deleted", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" deleted`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Note deleted successfully");
   } catch (err) {
