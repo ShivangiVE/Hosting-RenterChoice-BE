@@ -42,6 +42,7 @@ const paymentInfoRequestRoutes = require("./src/routes/contactCards/paymentInfoR
 const vendorTypeRoutes = require("./src/routes/contactCards/vendorTypeRoutes");
 const searchRoutes = require("./src/routes/searchRoutes/searchRoutes");
 const emailTemplateRoutes = require("./src/routes/Settings/emailTemplateRoutes");
+const scopedForceResetRoutes = require("./src/routes/security/forceResetRoutes");
 const allowedOrigins = require("./src/config/corsOrigins");
 
 // const app = express();
@@ -115,6 +116,7 @@ app.use("/api/payment-info-requests", paymentInfoRequestRoutes);
 app.use("/api/vendor-types", vendorTypeRoutes);
 app.use("/api/search", searchRoutes);
 app.use("/api/email-templates", emailTemplateRoutes);
+app.use("/api/security/force-reset", scopedForceResetRoutes);
 
 app.use(errorHandler);
 

@@ -4,6 +4,7 @@ const modules = [
   require("./portfolio"),
   require("./ownerRequest"),
   require("./paymentInfo"),
+  require("./security"),
 ];
 
 const NOTIFICATION_TYPES = {};

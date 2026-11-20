@@ -2,10 +2,11 @@ const User = require("../../models/User");
 const { sendError, sendSuccess } = require("../../utils/response");
 const { hashToken } = require("../../utils/inviteToken");
 const { ROLE_LABELS } = require("../../utils/userInvite");
-
-
-// At least 8 chars with a letter and a number
-const STRONG_PASSWORD = /^(?=.*[A-Za-z])(?=.*\d).{8,128}$/;
+// At least 8 chars with a letter and a number (shared with password-reset)
+const {
+  STRONG_PASSWORD,
+  STRONG_PASSWORD_MESSAGE,
+} = require("../../constants/password");
 
 
 const INVALID_LINK =
@@ -46,11 +47,7 @@ exports.acceptInvite = async (req, res) => {
 
     if (token.length < 32) return sendError(res, INVALID_LINK, 400);
     if (!STRONG_PASSWORD.test(password)) {
-      return sendError(
-        res,
-        "Password must be at least 8 characters and include a letter and a number",
-        400,
-      );
+      return sendError(res, STRONG_PASSWORD_MESSAGE, 400);
     }
 
     const user = await findUserByInviteToken(token);

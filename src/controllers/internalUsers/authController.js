@@ -7,6 +7,10 @@ const { INTERNAL_ROLES } = require("../../constants/roles");
 // Generate JWT
 const generateToken = require("../../utils/generateToken");
 const { sendPasswordChangedEmail } = require("../../services/emailService");
+const {
+  PASSWORD_RESET_REQUIRED,
+  PASSWORD_RESET_REQUIRED_MSG,
+} = require("../../utils/forceReset/sessionCheck");
 
 // Used by changePassword (forgot/reset is the shared OTP flow in /api/auth)
 const MIN_PASSWORD_LENGTH = 8;
@@ -27,6 +31,13 @@ exports.loginInternal = async (req, res, next) => {
         "Your account has been deactivated. Please contact your administrator.",
         403,
       );
+    }
+
+    // Admin force reset: the old password no longer works, so say why
+    if (user.mustResetPassword) {
+      return sendError(res, PASSWORD_RESET_REQUIRED_MSG, 403, {
+        code: PASSWORD_RESET_REQUIRED,
+      });
     }
 
     const isMatch = await user.matchPassword(password);
