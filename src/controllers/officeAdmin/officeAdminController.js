@@ -71,11 +71,11 @@ exports.createInternalUser = async (req, res) => {
     if (lpm.error) return sendError(res, lpm.error, 400);
 
     // Invite flow: body.password is ignored; the user sets their own
-    const { user, inviteToken, error, status } = await createUserAccount(
+    const { user, inviteToken, error, status, code } = await createUserAccount(
       req.body,
       { role, createdBy: req.user._id, invite: true },
     );
-    if (error) return sendError(res, error, status);
+    if (error) return sendError(res, error, status, code && { code });
 
     if (lpm.value === true) {
       await setLpmStatus({ user, isLPM: true, performer: req.user, req });
