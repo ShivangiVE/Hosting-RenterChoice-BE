@@ -14,6 +14,7 @@ const bcrypt = require("bcryptjs");
 const AuditService = require("../../services/auditService");
 const UserStatusLog = require("../../models/UserStatusLog");
 const { withInvitePending } = require("../../utils/userInvite");
+const { INACTIVE_EMAIL_MESSAGE } = require("../../utils/createUserAccount");
 
 // ── Rules ──────────────────────────────────────────────────────────────────
 // Franchise = Brokerage, Expansion = Team/Office (client, Oct 26 call).
@@ -237,11 +238,16 @@ exports.createTeam = async (req, res) => {
   // Independent lookups run together; responses keep the same order below.
   const [banking, emailTaken] = await Promise.all([
     validateBankDetails(scope.body.banking, { optional: true }),
-    User.exists({ email: admin.email }),
+    User.findOne({ email: admin.email }).select("isActive").lean(),
   ]);
   errors.push(...banking.errors);
   if (errors.length) return sendError(res, errors.join(", "), 400);
 
+  if (emailTaken && emailTaken.isActive === false) {
+    return sendError(res, INACTIVE_EMAIL_MESSAGE, 409, {
+      code: "EMAIL_INACTIVE_USER",
+    });
+  }
   if (emailTaken) {
     return sendError(res, "A user with this email already exists", 409);
   }

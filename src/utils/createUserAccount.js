@@ -13,6 +13,10 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const PHONE_RE = /^\+?[0-9\s().-]{7,30}$/;
 
+// Same email as a deactivated account → don't reveal its role/team
+const INACTIVE_EMAIL_MESSAGE =
+  "This email belongs to a deactivated account. Ask the Master Admin to reactivate it instead of creating a new user.";
+
 const clean = (value) =>
   value === undefined || value === null ? "" : String(value).trim();
 
@@ -87,7 +91,17 @@ const createUserAccount = async (
   });
   if (error) return { error, status: 400 };
 
-  if (await User.exists({ email: data.email })) {
+  const existing = await User.findOne({ email: data.email })
+    .select("isActive")
+    .lean();
+  if (existing && existing.isActive === false) {
+    return {
+      error: INACTIVE_EMAIL_MESSAGE,
+      status: 409,
+      code: "EMAIL_INACTIVE_USER",
+    };
+  }
+  if (existing) {
     return { error: "User already exists", status: 409 };
   }
 
@@ -120,4 +134,5 @@ module.exports = {
   createUserAccount,
   parseNewUserInput,
   toCreatedUser,
+  INACTIVE_EMAIL_MESSAGE,
 };

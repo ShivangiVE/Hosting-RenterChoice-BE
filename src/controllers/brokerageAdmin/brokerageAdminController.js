@@ -56,11 +56,11 @@ const withTeamName = (admin) => ({
 exports.createOfficeAdmin = async (req, res) => {
   try {
     // Invite flow: body.password is ignored; the user sets their own
-    const { user, inviteToken, error, status } = await createUserAccount(
+    const { user, inviteToken, error, status, code } = await createUserAccount(
       req.body,
       { role: "OfficeAdmin", createdBy: req.user._id, invite: true },
     );
-    if (error) return sendError(res, error, status);
+    if (error) return sendError(res, error, status, code && { code });
 
     const inviteEmailSent = await trySendUserInvite({
       user,
@@ -92,11 +92,11 @@ exports.createBrokerageStaff = async (req, res) => {
     }
 
     // Invite flow: body.password is ignored; the user sets their own
-    const { user, inviteToken, error, status } = await createUserAccount(
+    const { user, inviteToken, error, status, code } = await createUserAccount(
       req.body,
       { role, createdBy: req.user._id, invite: true },
     );
-    if (error) return sendError(res, error, status);
+    if (error) return sendError(res, error, status, code && { code });
 
     // Link the staff member to the brokerage itself. If this ever fails, the
     // createdBy fallback in brokerageStaffFilter still finds them.
