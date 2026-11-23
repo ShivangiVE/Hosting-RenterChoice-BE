@@ -18,6 +18,14 @@ const {
   validateInvite,
   acceptInvite,
 } = require("../../controllers/internalUsers/inviteController");
+const { createUserLimiter } = require("../../middleware/userRateLimiter");
+
+// Per logged-in user (used after protect)
+const changePasswordLimiter = createUserLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many attempts. Please try again later.",
+});
 
 const resetLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -63,6 +71,12 @@ router.post("/accept-invite", resetLimiter, acceptInvite);
 // Protected
 router.get("/profile", protect, authorize(...INTERNAL_ROLES), getProfile);
 router.put("/profile", protect, authorize(...INTERNAL_ROLES), updateProfile);
-router.put("/change-password", protect, validate, changePassword);
+router.put(
+  "/change-password",
+  protect,
+  authorize(...INTERNAL_ROLES),
+  changePasswordLimiter,
+  changePassword,
+);
 
 module.exports = router;
