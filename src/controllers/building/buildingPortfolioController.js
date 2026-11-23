@@ -549,7 +549,9 @@ exports.getBuildingsList = async (req, res) => {
     }
 
     const buildings = await Building.find(query)
-      .select("buildingAbbreviation formData.address formData.city portfolio")
+      .select(
+        "buildingAbbreviation formData.address formData.city portfolio isMultiUnit",
+      )
       .populate("portfolio", "portfolioAbbreviation")
       .lean();
 
@@ -561,6 +563,7 @@ exports.getBuildingsList = async (req, res) => {
       address: b.formData?.address || "",
       city: b.formData?.city || "",
       portfolio: b.portfolio,
+      isMultiUnit: b.isMultiUnit === true,
     }));
 
     return sendSuccess(res, "Building list fetched", {
