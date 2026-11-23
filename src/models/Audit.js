@@ -32,6 +32,7 @@ const AUDIT_ACTIONS = [
   // access
   "impersonated",
   "password_reset_completed",
+  "password_changed",
   "force_reset_executed",
   "force_reset_user",
   "reset_link_sent",
