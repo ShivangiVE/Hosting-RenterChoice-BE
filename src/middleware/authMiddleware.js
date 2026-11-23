@@ -2,8 +2,7 @@ const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const { sendError } = require("../utils/response");
 const {
-  PASSWORD_RESET_REQUIRED,
-  PASSWORD_RESET_REQUIRED_MSG,
+  getStaleTokenError,
   isTokenIssuedBeforePasswordReset,
 } = require("../utils/forceReset/sessionCheck");
 
@@ -31,10 +30,8 @@ const protect = async (req, res, next) => {
       // ── Admin force reset: every token issued before it is dead (all
       // platforms). Same check in the socket handshake (socket.js).
       if (isTokenIssuedBeforePasswordReset(decoded, user)) {
-        return res.status(401).json({
-          code: PASSWORD_RESET_REQUIRED,
-          message: PASSWORD_RESET_REQUIRED_MSG,
-        });
+        const { code, message } = getStaleTokenError(user);
+        return res.status(401).json({ code, message });
       }
 
       // ── Impersonation (Login As) ─────────────────────────────────────────

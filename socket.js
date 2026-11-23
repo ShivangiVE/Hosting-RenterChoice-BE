@@ -7,6 +7,7 @@ const { canSendMessage } = require("./src/domain/chatPolicy");
 const allowedOrigins = require("./src/config/corsOrigins");
 const {
   PASSWORD_RESET_REQUIRED,
+  getStaleTokenError,
   isTokenIssuedBeforePasswordReset,
 } = require("./src/utils/forceReset/sessionCheck");
 const { registerAuditRoomHandlers } = require("./src/sockets/auditRooms");
@@ -58,10 +59,15 @@ module.exports = {
 
         // ── Admin force reset (same rule as authMiddleware.protect) ──────────
         if (isTokenIssuedBeforePasswordReset(decoded, user)) {
-          const err = new Error("Password reset required");
-          err.code = PASSWORD_RESET_REQUIRED;
+          const { code } = getStaleTokenError(user);
+          const err = new Error(
+            code === PASSWORD_RESET_REQUIRED
+              ? "Password reset required"
+              : "Password changed",
+          );
+          err.code = code;
           // Socket.IO only sends message + data to the client
-          err.data = { code: PASSWORD_RESET_REQUIRED };
+          err.data = { code };
           return next(err);
         }
 

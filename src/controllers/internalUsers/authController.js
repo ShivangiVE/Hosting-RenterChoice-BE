@@ -19,6 +19,7 @@ const {
   STRONG_PASSWORD_MESSAGE,
 } = require("../../constants/password");
 const AuditService = require("../../services/auditService");
+const { markPasswordChanged } = require("../../utils/markPasswordChanged");
 
 // Login
 exports.loginInternal = async (req, res, next) => {
@@ -175,8 +176,7 @@ exports.changePassword = async (req, res, next) => {
 
     // e. Save (hashed by the pre-save hook) and end every other web session
     user.password = newPassword;
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    markPasswordChanged(user);
 
     const savedUser = await user.save();
 
@@ -201,7 +201,7 @@ exports.changePassword = async (req, res, next) => {
     // f. Fresh token on the new session version, so this browser stays signed in
     const token = generateToken({
       user: savedUser,
-      platform: decoded.platform || "web",
+      platform: decoded.platform === "mobile" ? "mobile" : "web",
       portal: "internal",
     });
 

@@ -1,5 +1,8 @@
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 const User = require("../../models/User");
+const AuditService = require("../../services/auditService");
+const { markPasswordChanged } = require("../../utils/markPasswordChanged");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { hashInviteToken } = require("../../services/ownerInviteService");
@@ -762,6 +765,21 @@ exports.uploadProfileImage = async (req, res) => {
 // Change Password
 exports.changePassword = async (req, res, next) => {
   try {
+    // Login As session → not allowed. protect already verified the token.
+    const authHeader = req.headers.authorization || "";
+    const bearer = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : "";
+    const decoded = jwt.decode(bearer) || {};
+    if (decoded.impersonatedBy) {
+      return sendError(
+        res,
+        "Password can't be changed while signed in as another user.",
+        403,
+        { code: "IMPERSONATION_NOT_ALLOWED" },
+      );
+    }
+
     const userId = req.user.id;
     const { currentPassword, newPassword } = req.body;
 
@@ -782,15 +800,27 @@ exports.changePassword = async (req, res, next) => {
 
     const isMatch = await user.matchPassword(currentPassword);
     if (!isMatch) {
-      return sendError(res, "Current password is incorrect", 401);
+      return sendError(res, "Current password is incorrect", 401, {
+        code: "INVALID_CURRENT_PASSWORD",
+      });
     }
 
     user.password = newPassword;
 
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    markPasswordChanged(user);
 
     await user.save();
+
+    // Audit (fire-and-forget, no password values)
+    AuditService.logActivity({
+      action: "password_changed",
+      entityType: "user",
+      entityId: user._id,
+      performedBy: user._id,
+      actionDetails: "Password changed",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    }).catch(() => {});
 
     sendPasswordChangedEmail({
       to: user.email,
@@ -799,7 +829,14 @@ exports.changePassword = async (req, res, next) => {
       console.error("Password changed notice failed:", e.message),
     );
 
-    return sendSuccess(res, "Password updated successfully");
+    // Fresh token on the new session version, so this device stays signed in
+    const token = generateToken({
+      user,
+      platform: decoded.platform === "mobile" ? "mobile" : "web",
+      portal: "external",
+    });
+
+    return sendSuccess(res, "Password updated successfully", { token });
   } catch (err) {
     next(err);
   }
@@ -900,8 +937,7 @@ exports.resetPassword = async (req, res, next) => {
     user.password = password; // hashed by the pre-save hook
 
     // Log out every existing session
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    markPasswordChanged(user);
 
     // Invited owner proved email ownership → activate
     if (user.accountStatus === "invited") {
@@ -916,8 +952,9 @@ exports.resetPassword = async (req, res, next) => {
     user.resetPasswordExpires = undefined;
     user.resetPasswordOTPAttempts = 0;
 
-    // A new password also satisfies an admin force reset (no new
-    // passwordChangedAt: only a force reset sets that)
+    // A new password also satisfies an admin force reset (passwordChangedAt:
+    // set by a force reset, or by markPasswordChanged above when the
+    // SIGNOUT_ALL_ON_PASSWORD_CHANGE flag is on)
     user.mustResetPassword = false;
     user.resetTokenHash = undefined;
     user.resetTokenExpires = undefined;
