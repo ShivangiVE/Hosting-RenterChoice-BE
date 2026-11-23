@@ -28,6 +28,14 @@ const {
 } = require("../../validators/authValidator");
 const validate = require("../../middleware/validate");
 const profileUpload = require("../../middleware/profileUpload");
+const { createUserLimiter } = require("../../middleware/userRateLimiter");
+
+// Per logged-in user (used after protect) — same as internal change-password
+const changePasswordLimiter = createUserLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many attempts. Please try again later.",
+});
 
 const accountVerifyLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -191,6 +199,6 @@ router.post(
   profileUpload.single("avatar"),
   uploadProfileImage,
 );
-router.put("/change-password", protect, changePassword);
+router.put("/change-password", protect, changePasswordLimiter, changePassword);
 
 module.exports = router;

@@ -184,8 +184,10 @@ const userSchema = new mongoose.Schema(
       index: { sparse: true },
     },
     resetTokenExpires: { type: Date, select: false },
-    // Set ONLY by an admin force reset: tokens issued before it are rejected
-    // by protect + the socket handshake (all platforms, incl. mobile)
+    // Set by an admin force reset, and by any password change/reset when
+    // SIGNOUT_ALL_ON_PASSWORD_CHANGE=true (utils/markPasswordChanged): tokens
+    // issued before it are rejected by protect + the socket handshake
+    // (all platforms, incl. mobile)
     passwordChangedAt: { type: Date },
     forceResetRun: { type: mongoose.Schema.Types.ObjectId, default: null },
 

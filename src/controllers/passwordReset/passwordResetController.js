@@ -16,6 +16,10 @@ const {
   hashResetToken,
   buildResetLink,
 } = require("../../utils/forceReset/resetToken");
+const {
+  isSignoutAllEnabled,
+  getPasswordChangedAt,
+} = require("../../utils/markPasswordChanged");
 
 // Public, shared by every user type (internal, Owner, Vendor, Tenant).
 // Tokens / links are never logged or returned.
@@ -149,7 +153,8 @@ exports.completePasswordReset = async (req, res) => {
     const passwordHash = await bcrypt.hash(password, await bcrypt.genSalt(10));
 
     // One atomic, single-use update: two parallel submits can't both succeed.
-    // passwordChangedAt is NOT set here (only an admin force reset sets it).
+    // passwordChangedAt is set here only when SIGNOUT_ALL_ON_PASSWORD_CHANGE
+    // is on (same rule as markPasswordChanged); otherwise only a force reset sets it.
     const user = await User.findOneAndUpdate(
       {
         resetTokenHash: hashResetToken(token),
@@ -157,7 +162,13 @@ exports.completePasswordReset = async (req, res) => {
         isActive: true,
       },
       {
-        $set: { password: passwordHash, mustResetPassword: false },
+        $set: {
+          password: passwordHash,
+          mustResetPassword: false,
+          ...(isSignoutAllEnabled() && {
+            passwordChangedAt: getPasswordChangedAt(),
+          }),
+        },
         $unset: { resetTokenHash: 1, resetTokenExpires: 1 },
         $inc: { internalWebSessionVersion: 1, externalWebSessionVersion: 1 },
       },
