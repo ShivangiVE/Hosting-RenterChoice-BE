@@ -16,6 +16,21 @@ const WorkOrder = require("../../models/WorkOrder");
 const ServiceAgreement = require("../../models/ServiceAgreement");
 const AuditService = require("../../services/auditService");
 const { validateEpayPayload } = require("../../utils/epayPayload");
+const {
+  getContactCardScope,
+  findCompanyInScope,
+} = require("../../utils/contactCardScope");
+
+// Team scope guard: true when the company is visible to the caller,
+// otherwise sends 404 (never reveals out-of-scope companies exist)
+const ensureCompanyInScope = async (req, res, id) => {
+  const company = await findCompanyInScope(req, id);
+  if (!company) {
+    sendError(res, "Company not found", 404);
+    return false;
+  }
+  return true;
+};
 
 // Create Company
 exports.createCompany = async (req, res) => {
@@ -74,7 +89,11 @@ exports.createCompany = async (req, res) => {
     return sendSuccess(res, "Company created successfully", { company }, 201);
   } catch (err) {
     if (err.code === 11000) {
-      return sendError(res, "Company already exists", 400);
+      return sendError(
+        res,
+        "A company with this name already exists. Please contact your administrator.",
+        400,
+      );
     }
     return sendError(res, err.message, 500);
   }
@@ -85,8 +104,12 @@ exports.listCompanies = async (req, res) => {
   try {
     const { search = "", vendorType = "", page = 1, limit = 50 } = req.query;
 
+    // Team scope — null means Admin (no restriction)
+    const scope = await getContactCardScope(req.user);
+
     const query = {
       isActive: true,
+      ...(scope?.companyFilter || {}),
     };
 
     if (search) {
@@ -136,6 +159,8 @@ exports.getCompanyDetails = async (req, res) => {
   try {
     const { id } = req.params;
     const { includeVendors } = req.query;
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     //  fetch company
     const company = await Company.findById(id)
@@ -202,6 +227,8 @@ exports.getCompanyWorkOrders = async (req, res) => {
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
 
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
     const vendorIds = await resolveCompanyVendorIds(id);
     if (vendorIds.length === 0) {
       return sendSuccess(res, "Work orders fetched", {
@@ -246,6 +273,8 @@ exports.getCompanyServiceAgreements = async (req, res) => {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const vendorIds = await resolveCompanyVendorIds(id);
     if (vendorIds.length === 0) {
@@ -292,8 +321,7 @@ exports.getCompanyOverview = async (req, res) => {
       return sendError(res, "Invalid company id", 400);
     }
 
-    const companyExists = await Company.exists({ _id: id });
-    if (!companyExists) return sendError(res, "Company not found", 404);
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     // Accepted jobs stay with the company even if that vendor was removed later
     const [vendorIds, openWorkOrderMatch, vendorCount] = await Promise.all([
@@ -369,6 +397,8 @@ exports.updateCompany = async (req, res) => {
       return sendError(res, "Invalid company id", 400);
     }
 
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
     if (!companyName?.trim()) {
       return sendError(res, "Company name is required", 400);
     }
@@ -423,6 +453,8 @@ exports.reactivateCompany = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const company = await Company.findById(id).select(
       "companyName companyAccountNumber isActive deactivatedAt paymentInfoPurgedAt",
@@ -480,6 +512,8 @@ exports.removeVendorFromCompany = async (req, res) => {
   try {
     const { companyId, vendorId } = req.params;
 
+    if (!(await ensureCompanyInScope(req, res, companyId))) return;
+
     const vendor = await User.findOneAndUpdate(
       {
         _id: vendorId,
@@ -511,6 +545,8 @@ exports.getCompanyPaymentInfo = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const company = await Company.findById(id).select("paymentInfo.epay");
 
@@ -551,6 +587,8 @@ exports.updateCompanyPaymentInfo = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const { errors, bank } = await validateEpayPayload(req.body);
     if (errors.length) {
@@ -635,6 +673,8 @@ exports.revealCompanyAccountNumber = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const company = await Company.findById(id).select(
       "companyName +paymentInfo.epay.accountNumberEncrypted paymentInfo.epay.bankId",
