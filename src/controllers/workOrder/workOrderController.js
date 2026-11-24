@@ -44,6 +44,7 @@ const {
 } = require("../../utils/generateAccountNumber");
 const resolveCompanyVendorIds = require("../../utils/resolveCompanyVendorIds");
 const buildCompanyScopeFilter = require("../../utils/buildCompanyScopeFilter");
+const { findAssignableCompany } = require("../../utils/contactCardScope");
 const {
   buildVendorWorkOrderMatch,
   buildVendorServiceAgreementMatch,
@@ -63,6 +64,34 @@ const {
 } = require("../../services/workOrderReminderService");
 const AuditService = require("../../services/auditService");
 const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
+
+/**
+ * Company assignment guard: the company must be a valid id, active and in the
+ * caller's team scope (Admin unscoped). Sends 400/404 and returns false otherwise.
+ */
+const ensureAssignableCompany = async (req, res, companyId) => {
+  if (!mongoose.isValidObjectId(companyId)) {
+    sendError(res, "Invalid company id", 400);
+    return false;
+  }
+  const company = await findAssignableCompany(req.user, companyId);
+  if (!company) {
+    sendError(res, "Company not found", 404);
+    return false;
+  }
+  return true;
+};
+
+/** Direct-vendor guard: must be an active User with role "Vendor". */
+const isValidVendorUser = async (vendorId) => {
+  if (!mongoose.isValidObjectId(vendorId)) return false;
+  const exists = await User.exists({
+    _id: vendorId,
+    role: "Vendor",
+    isActive: true,
+  });
+  return Boolean(exists);
+};
 
 /** First Mongoose validation message, for a clean 400 response. */
 const firstValidationMessage = (err) =>
@@ -155,9 +184,14 @@ exports.createWorkOrder = async (req, res) => {
     let resolvedVendor = null;
 
     if (vendor) {
+      if (!(await isValidVendorUser(vendor))) {
+        return sendError(res, "Invalid vendor", 400);
+      }
       assignmentType = "direct";
       resolvedVendor = vendor;
     } else if (company) {
+      if (!(await ensureAssignableCompany(req, res, company))) return;
+
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
@@ -884,6 +918,7 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
       page = 1,
       limit = 10,
       status,
+      company,
       vendor,
       category,
       workOrderType,
@@ -893,6 +928,11 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
 
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
+    }
+
+    const hasCompanyFilter = company && company !== "All";
+    if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
+      return sendError(res, "Invalid company id", 400);
     }
 
     const skip = (page - 1) * limit;
@@ -918,8 +958,13 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
       if (statusObj) filter.dynamicStatus = statusObj._id;
     }
 
-    // Vendor
-    if (vendor && vendor !== "All") filter.vendor = vendor;
+    // Company (pool or a vendor of the company); vendor kept as fallback
+    if (hasCompanyFilter) {
+      const companyScope = await buildCompanyScopeFilter(company);
+      filter.$and = (filter.$and || []).concat(companyScope);
+    } else if (vendor && vendor !== "All") {
+      filter.vendor = vendor;
+    }
 
     // Category
     if (category && category !== "All") filter.category = category;
@@ -1139,6 +1184,10 @@ exports.updateWorkOrder = async (req, res) => {
 
     // Never let "company" leak into a raw findByIdAndUpdate — it isn't a real field
     delete updateData.company;
+    // Assignment fields only change through the company/reassign paths
+    delete updateData.vendor;
+    delete updateData.assignedCompany;
+    delete updateData.vendorResponses;
 
     if (companyChanged) {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
@@ -1148,6 +1197,8 @@ exports.updateWorkOrder = async (req, res) => {
           403,
         );
       }
+
+      if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
       if (vendorIds.length === 0) {
@@ -2792,6 +2843,15 @@ exports.reassignWorkOrder = async (req, res) => {
       );
     }
 
+    // Company target must be in scope — re-sending to the current company is allowed
+    if (
+      targetType === "company" &&
+      String(assignTo) !== String(workOrder.assignedCompany || "") &&
+      !(await ensureAssignableCompany(req, res, assignTo))
+    ) {
+      return;
+    }
+
     const defaultStatus = await WODynamicStatus.findOne({ isDefault: true });
     if (!defaultStatus) {
       return sendError(
@@ -3558,9 +3618,14 @@ exports.createServiceAgreement = async (req, res) => {
     let resolvedVendor = null;
 
     if (vendor) {
+      if (!(await isValidVendorUser(vendor))) {
+        return sendError(res, "Invalid vendor", 400);
+      }
       assignmentType = "direct";
       resolvedVendor = vendor;
     } else if (company) {
+      if (!(await ensureAssignableCompany(req, res, company))) return;
+
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
@@ -3925,6 +3990,7 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
       page = 1,
       limit = 10,
       status,
+      company,
       vendor,
       category,
       dueDate,
@@ -3932,11 +3998,22 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
 
     if (!buildingId) return sendError(res, "Building ID is required", 400);
 
+    const hasCompanyFilter = company && company !== "All";
+    if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
+      return sendError(res, "Invalid company id", 400);
+    }
+
     const skip = (page - 1) * limit;
     const filter = { building: buildingId };
 
     if (status && status !== "All") filter.status = status;
-    if (vendor && vendor !== "All") filter.vendor = vendor;
+    // Company (pool or a vendor of the company); vendor kept as fallback
+    if (hasCompanyFilter) {
+      const companyScope = await buildCompanyScopeFilter(company);
+      filter.$and = (filter.$and || []).concat(companyScope);
+    } else if (vendor && vendor !== "All") {
+      filter.vendor = vendor;
+    }
     if (category && category !== "All") filter.category = category;
 
     if (dueDate && dueDate !== "All") {
@@ -4507,6 +4584,8 @@ exports.updateServiceAgreement = async (req, res) => {
         );
       }
 
+      if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
+
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
       if (vendorIds.length === 0) {
         return sendError(
@@ -4781,6 +4860,14 @@ exports.reassignServiceAgreement = async (req, res) => {
       sa.vendorResponses = [];
       vendorIdsToNotify = [vendorUser._id];
     } else {
+      // Company target must be in scope — re-sending to the current company is allowed
+      if (
+        String(assignTo) !== String(sa.assignedCompany || "") &&
+        !(await ensureAssignableCompany(req, res, assignTo))
+      ) {
+        return;
+      }
+
       const vendorIds = await resolveCompanyVendorIds(assignTo);
       if (vendorIds.length === 0) {
         return sendError(

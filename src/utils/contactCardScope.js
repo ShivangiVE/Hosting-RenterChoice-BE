@@ -61,4 +61,34 @@ const findCompanyInScope = async (req, id) => {
     .lean();
 };
 
-module.exports = { getContactCardScope, findCompanyInScope };
+/**
+ * Company-only team scope (no portfolio queries) — for pickers/assignment.
+ * Admin → null (no filter); everyone else → companies created by the team.
+ */
+const getCompanyScopeFilter = async (user) => {
+  if (user?.role === "Admin") return null;
+
+  let teamIds = await resolveTeamUserIds(user);
+  if (!teamIds || teamIds.length === 0) teamIds = [user._id];
+
+  return { createdBy: { $in: teamIds } };
+};
+
+/**
+ * The company if it is active and inside the caller's scope, otherwise null.
+ * Used to validate company assignments on work orders / service agreements.
+ */
+const findAssignableCompany = async (user, id) => {
+  if (!mongoose.isValidObjectId(id)) return null;
+  const filter = await getCompanyScopeFilter(user);
+  return Company.findOne({ _id: id, isActive: true, ...(filter || {}) })
+    .select("_id")
+    .lean();
+};
+
+module.exports = {
+  getContactCardScope,
+  findCompanyInScope,
+  getCompanyScopeFilter,
+  findAssignableCompany,
+};

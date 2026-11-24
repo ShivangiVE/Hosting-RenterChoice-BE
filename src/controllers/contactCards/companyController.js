@@ -19,6 +19,7 @@ const { validateEpayPayload } = require("../../utils/epayPayload");
 const {
   getContactCardScope,
   findCompanyInScope,
+  getCompanyScopeFilter,
 } = require("../../utils/contactCardScope");
 
 // Team scope guard: true when the company is visible to the caller,
@@ -139,8 +140,12 @@ exports.listCompanies = async (req, res) => {
 // For Filters and Dropdowns
 exports.getCompaniesList = async (req, res) => {
   try {
+    // Team scope — null means Admin (no restriction)
+    const scopeFilter = await getCompanyScopeFilter(req.user);
+
     const companies = await Company.find({
       isActive: true,
+      ...(scopeFilter || {}),
     })
       .select("companyName")
       .sort({ companyName: 1 })
@@ -199,7 +204,10 @@ exports.searchCompanies = async (req, res) => {
   try {
     const { q = "", limit = 20 } = req.query;
 
-    const query = { isActive: true };
+    // Team scope — null means Admin (no restriction)
+    const scopeFilter = await getCompanyScopeFilter(req.user);
+
+    const query = { isActive: true, ...(scopeFilter || {}) };
 
     if (q.trim()) {
       // Uses the companyNameNormalized index for fast prefix/substring search
