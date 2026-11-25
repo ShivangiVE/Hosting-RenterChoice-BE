@@ -27,6 +27,14 @@ const notifyAttachedOwners = (portfolioId, ownerIds) => {
 };
 const { sendSuccess, sendError } = require("../../utils/response");
 const { buildOpenWorkOrderMatch } = require("../workOrder/workOrderQueryBuilder");
+const {
+  isBuildingInScope,
+  isPortfolioInScope,
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+  getPortfolioScopeFilter,
+} = require("../../utils/buildingScope");
+const { findInspectionInScope } = require("../../utils/repairScope");
 
 const validateAgainstTemplate = (template, formData) => {
   const errors = [];
@@ -103,6 +111,22 @@ async function findActivePortfolioOrError(portfolioId) {
     };
   }
   return { error: null };
+}
+
+// Portfolio assignment: must be in the caller's team scope (Admin unscoped,
+// so Admin keeps findActivePortfolioOrError's exact behaviour)
+async function findAssignablePortfolioOrError(user, portfolioId) {
+  if (!(await isPortfolioInScope(user, portfolioId))) {
+    return { error: "Portfolio not found", status: 404 };
+  }
+  return findActivePortfolioOrError(portfolioId);
+}
+
+// IR sent with an inspection/marketing form: must exist, be on this building
+// and be in the caller's IR scope
+async function isRequestForBuilding(req, requestId, buildingId) {
+  const ir = await findInspectionInScope(req, requestId, "building");
+  return Boolean(ir) && String(ir.building) === String(buildingId);
 }
 
 const normalizeBoolean = (val) => {
@@ -190,7 +214,10 @@ exports.createBuilding = async (req, res) => {
     }
 
     if (formData.portfolio) {
-      const check = await findActivePortfolioOrError(formData.portfolio);
+      const check = await findAssignablePortfolioOrError(
+        req.user,
+        formData.portfolio,
+      );
       if (check.error) return sendError(res, check.error, check.status);
     }
 
@@ -237,6 +264,10 @@ exports.createBuilding = async (req, res) => {
 exports.getBuildingDetails = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation")
@@ -308,12 +339,12 @@ exports.getBuildingOwners = async (req, res) => {
       return sendError(res, "Invalid building id", 400);
     }
 
-    // Team scope (same rule as getAllBuildings) — null means Admin
-    const allowedUserIds = await resolveTeamUserIds(req.user);
-    const filter = { _id: id };
-    if (allowedUserIds !== null) filter.createdBy = { $in: allowedUserIds };
+    // Team scope (shared building rule) — Admin unscoped
+    if (!(await isBuildingInScope(req.user, id))) {
+      return sendError(res, "Building not found", 404);
+    }
 
-    const building = await Building.findOne(filter).select("portfolio").lean();
+    const building = await Building.findById(id).select("portfolio").lean();
     if (!building) return sendError(res, "Building not found", 404);
 
     const portfolio = building.portfolio
@@ -580,6 +611,8 @@ exports.updateBuilding = async (req, res) => {
     const { id } = req.params;
     const { inspectionData, marketingData, ...formData } = req.body;
 
+    if (!(await ensureBuildingInScope(req, res, id))) return;
+
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
 
@@ -690,7 +723,12 @@ exports.updateBuilding = async (req, res) => {
     }
 
     if (formData.portfolio !== undefined) {
-      const check = await findActivePortfolioOrError(formData.portfolio);
+      // Moving to another portfolio → it must be in scope; re-saving the
+      // current one keeps the existing check only
+      const check =
+        String(formData.portfolio) !== String(building.portfolio)
+          ? await findAssignablePortfolioOrError(req.user, formData.portfolio)
+          : await findActivePortfolioOrError(formData.portfolio);
       if (check.error) return sendError(res, check.error, check.status);
       building.portfolio = formData.portfolio;
     }
@@ -739,7 +777,10 @@ exports.bulkUpdateBuildings = async (req, res) => {
     for (const update of updates) {
       const { id, ...formData } = update;
 
-      const building = await Building.findById(id);
+      // Out-of-scope ids look like missing ones (Admin unscoped)
+      const building = (await isBuildingInScope(req.user, id))
+        ? await Building.findById(id)
+        : null;
       if (!building) {
         results.push({ id, success: false, message: "Building not found" });
         continue;
@@ -766,7 +807,10 @@ exports.bulkUpdateBuildings = async (req, res) => {
       }
 
       if (formData.portfolio !== undefined) {
-        const check = await findActivePortfolioOrError(formData.portfolio);
+        const check =
+          String(formData.portfolio) !== String(building.portfolio)
+            ? await findAssignablePortfolioOrError(req.user, formData.portfolio)
+            : await findActivePortfolioOrError(formData.portfolio);
         if (check.error) {
           results.push({ id, success: false, message: check.error });
           continue;
@@ -798,6 +842,8 @@ exports.deleteBuilding = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureBuildingInScope(req, res, id))) return;
+
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
 
@@ -825,6 +871,10 @@ exports.deleteBuilding = async (req, res) => {
 exports.getBuildingWithInspection = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation");
@@ -864,6 +914,10 @@ exports.getBuildingWithInspection = async (req, res) => {
 exports.getBuildingWithMarketing = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation");
@@ -905,6 +959,12 @@ exports.updateBuildingInspection = async (req, res) => {
   try {
     const { id } = req.params;
     const { inspectionData, requestId } = req.body;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+    if (requestId && !(await isRequestForBuilding(req, requestId, id))) {
+      return sendError(res, "Inspection request not found", 404);
+    }
 
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
@@ -981,6 +1041,12 @@ exports.updateBuildingMarketing = async (req, res) => {
   try {
     const { id } = req.params;
     const { marketingData, requestId } = req.body; // Add requestId from request
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+    if (requestId && !(await isRequestForBuilding(req, requestId, id))) {
+      return sendError(res, "Inspection request not found", 404);
+    }
 
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
@@ -1161,6 +1227,12 @@ exports.createPortfolio = async (req, res) => {
 exports.getPortfolioDetails = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (
+      !(await ensurePortfolioInScope(req, res, id, { allowClerkAssigned: true }))
+    )
+      return;
+
     const portfolio = await Portfolio.findById(id)
       .populate("createdBy", "preferredName email")
       .populate(
@@ -1401,6 +1473,8 @@ exports.updatePortfolio = async (req, res) => {
     const formData = req.body;
     const { ownerIds, ...portfolioData } = formData;
 
+    if (!(await ensurePortfolioInScope(req, res, id))) return;
+
     // Ensure portfolio exists
     const portfolio = await Portfolio.findById(id);
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
@@ -1487,7 +1561,10 @@ exports.bulkUpdatePortfolios = async (req, res) => {
     for (const update of updates) {
       const { id, ...formData } = update;
 
-      const portfolio = await Portfolio.findById(id);
+      // Out-of-scope ids look like missing ones (Admin unscoped)
+      const portfolio = (await isPortfolioInScope(req.user, id))
+        ? await Portfolio.findById(id)
+        : null;
       if (!portfolio) {
         results.push({ id, success: false, message: "Portfolio not found" });
         continue;
@@ -1555,7 +1632,13 @@ exports.updatePortfolioStatus = async (req, res) => {
       );
     }
 
-    const portfolios = await Portfolio.find({ _id: { $in: ids } })
+    // Team scope: out-of-scope ids end up in `notFound` (Admin unscoped)
+    const scopeFilter = await getPortfolioScopeFilter(req.user);
+    const portfolios = await Portfolio.find(
+      scopeFilter
+        ? { $and: [{ _id: { $in: ids } }, scopeFilter] }
+        : { _id: { $in: ids } },
+    )
       .select("_id portfolioAbbreviation owners status")
       .lean();
 
@@ -1638,6 +1721,8 @@ exports.deletePortfolio = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensurePortfolioInScope(req, res, id))) return;
+
     const portfolio = await Portfolio.findById(id);
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
 
@@ -1654,6 +1739,13 @@ exports.deletePortfolio = async (req, res) => {
 exports.getBuildingsByPortfolio = async (req, res) => {
   try {
     const { portfolioId } = req.params;
+
+    if (
+      !(await ensurePortfolioInScope(req, res, portfolioId, {
+        allowClerkAssigned: true,
+      }))
+    )
+      return;
 
     // Ensure portfolio exists
     const portfolio = await Portfolio.findById(portfolioId)
@@ -1719,6 +1811,9 @@ exports.getPortfolioStats = async (req, res) => {
     if (!mongoose.isValidObjectId(id)) {
       return sendError(res, "Invalid portfolio id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, id))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const exists = await Portfolio.exists({ _id: id });
     if (!exists) return sendError(res, "Portfolio not found", 404);
@@ -1763,6 +1858,9 @@ exports.getBuildingStats = async (req, res) => {
     const { id } = req.params;
     if (!mongoose.isValidObjectId(id)) {
       return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, id))) {
+      return sendError(res, "Building not found", 404);
     }
 
     const building = await Building.findById(id)
@@ -1909,6 +2007,13 @@ exports.updatePortfolioSummary = async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isValidObjectId(id)) {
     return sendError(res, "Invalid portfolio id", 400);
+  }
+  try {
+    if (!(await isPortfolioInScope(req.user, id))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
+  } catch (err) {
+    return sendError(res, err.message || "Failed to update portfolio", 500);
   }
 
   const session = await mongoose.startSession();
@@ -2080,6 +2185,9 @@ exports.addOwnersToPortfolio = async (req, res) => {
     if (!mongoose.isValidObjectId(portfolioId)) {
       return sendError(res, "Invalid portfolio id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const rawIds = Array.isArray(req.body?.ownerIds) ? req.body.ownerIds : [];
     const ownerIds = [...new Set(rawIds.map(String))];
@@ -2172,6 +2280,9 @@ exports.resendOwnerInvite = async (req, res) => {
     ) {
       return sendError(res, "Invalid id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const portfolio = await Portfolio.findOne({
       _id: portfolioId,
@@ -2241,6 +2352,16 @@ exports.resendOwnerInvite = async (req, res) => {
 exports.removeOwnerFromPortfolio = async (req, res) => {
   try {
     const { portfolioId, ownerId } = req.params;
+
+    if (!mongoose.isValidObjectId(portfolioId)) {
+      return sendError(res, "Invalid portfolio id", 400);
+    }
+    if (!mongoose.isValidObjectId(ownerId)) {
+      return sendError(res, "Invalid owner id", 400);
+    }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const portfolio = await Portfolio.findByIdAndUpdate(
       portfolioId,

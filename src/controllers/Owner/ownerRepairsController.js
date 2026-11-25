@@ -7,6 +7,7 @@ const User = require("../../models/User");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const { sendSuccess, sendError } = require("../../utils/response");
 const { getOwnerDocumentScope } = require("../../utils/ownerDocumentScope");
+const { findWorkOrderInScope } = require("../../utils/repairScope");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const { createWithSequence, PENDING_NUMBER } = require("../../utils/sequence");
 const {
@@ -747,6 +748,10 @@ exports.reviewOwnerRequest = async (req, res) => {
     if (action === "reject" && !notes) {
       return sendError(res, "Please give a reason so the owner knows why", 400);
     }
+
+    // Team scope: only owner requests on the reviewer's team buildings
+    if (!(await findWorkOrderInScope(req, id, "_id")))
+      return sendError(res, "Work order not found", 404);
 
     const now = new Date();
     const update =

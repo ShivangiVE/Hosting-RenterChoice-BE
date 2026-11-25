@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Company = require("../models/ContactCards/Company");
+const Contact = require("../models/ContactCards/Contact");
 
 // Entities that store notes/documents as { sourceType, sourceId }
 const NOTE_SOURCE_TYPES = [
@@ -9,6 +10,7 @@ const NOTE_SOURCE_TYPES = [
   "task",
   "todo",
   "company",
+  "contact",
 ];
 
 /**
@@ -27,6 +29,9 @@ async function validateSourceRef(sourceType, sourceId) {
   }
   if (sourceType === "company" && !(await Company.exists({ _id: sourceId }))) {
     return { status: 404, message: "Company not found" };
+  }
+  if (sourceType === "contact" && !(await Contact.exists({ _id: sourceId }))) {
+    return { status: 404, message: "Contact not found" };
   }
   return null;
 }

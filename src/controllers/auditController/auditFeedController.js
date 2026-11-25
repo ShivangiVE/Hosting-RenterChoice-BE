@@ -4,6 +4,7 @@ const { buildingLabel } = require("../../services/audit/auditContext");
 const { sendSuccess, sendError } = require("../../utils/response");
 const {
   LIVE_AUDIT_ENTITY_TYPES,
+  isRecordAuditType,
   toObjectIdString,
   canAccessAuditEntity,
 } = require("../../services/audit/auditScope");
@@ -25,6 +26,12 @@ const CONTEXT_FIELD = {
 const NOT_FOUND = {
   building: "Building not found",
   portfolio: "Portfolio not found",
+  work_order: "Work order not found",
+  service_agreement: "Service agreement not found",
+  inspection_request: "Inspection request not found",
+  task: "Task not found",
+  todo: "Todo not found",
+  company: "Company not found",
 };
 
 const parseDate = (value) => {
@@ -33,13 +40,19 @@ const parseDate = (value) => {
   return Number.isNaN(d.getTime()) ? null : d;
 };
 
-// GET /api/audits?entityType=building|portfolio&entityId=<id>&page&limit&startDate&endDate
+// GET /api/audits?entityType=<type>&entityId=<id>&page&limit&startDate&endDate
+//   building / portfolio → every row on that building / portfolio (context)
+//   record types         → that record's own rows ({ entityType, entityId })
 exports.getAudits = async (req, res) => {
   try {
     const { entityType, page, limit, startDate, endDate } = req.query;
 
     if (!LIVE_AUDIT_ENTITY_TYPES.includes(entityType)) {
-      return sendError(res, "entityType must be building or portfolio", 400);
+      return sendError(
+        res,
+        `entityType must be one of: ${LIVE_AUDIT_ENTITY_TYPES.join(", ")}`,
+        400,
+      );
     }
 
     const entityId = toObjectIdString(req.query.entityId);
@@ -71,7 +84,9 @@ exports.getAudits = async (req, res) => {
     const allowed = await canAccessAuditEntity(req.user, entityType, entityId);
     if (!allowed) return sendError(res, NOT_FOUND[entityType], 404);
 
-    const filter = { [CONTEXT_FIELD[entityType]]: entityId };
+    const filter = isRecordAuditType(entityType)
+      ? { entityType, entityId }
+      : { [CONTEXT_FIELD[entityType]]: entityId };
     if (from || to) {
       filter.timestamp = {};
       if (from) filter.timestamp.$gte = from;

@@ -253,10 +253,16 @@ const buildVendorWorkOrderMatch = async (vendorId, query) => {
       const completedStatus = await WODynamicStatus.findOne({
         name: "Completed",
       });
-      match.$or = [
-        { status: "closed" },
-        completedStatus ? { dynamicStatus: completedStatus._id } : null,
-      ].filter(Boolean);
+      // Keep the vendor's own $or (vendor = self / invited) and AND the
+      // closed-or-completed condition with it — never replace it
+      match.$and = [
+        {
+          $or: [
+            { status: "closed" },
+            completedStatus ? { dynamicStatus: completedStatus._id } : null,
+          ].filter(Boolean),
+        },
+      ];
     } else if (tab === "Declined") {
       match.$or = [
         { vendor: vendorId, vendorResponse: "declined" },

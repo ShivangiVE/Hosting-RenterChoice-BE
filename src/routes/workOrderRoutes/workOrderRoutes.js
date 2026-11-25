@@ -188,9 +188,23 @@ router.get(
   getWorkOrdersByBuilding,
 );
 
-router.get("/work-orders/:id", protect, getWorkOrder);
+// Vendors may only read work orders offered/assigned to them (checked in controller)
+router.get(
+  "/work-orders/:id",
+  protect,
+  authorize(...WORK_ORDER_ROLES, "Vendor"),
+  getWorkOrder,
+);
 
-router.get("/work-orders/:id/reassign-summary", getWorkOrderReassignSummary);
+// Same roles as the reassign action it feeds (PATCH /work-orders/:id/reassign)
+router.get(
+  "/work-orders/:id/reassign-summary",
+  protect,
+  // Same roles as the SA reassign-summary — RepairsTeam receives the
+  // "reassign" notifications that open it; team scope is checked in the handler
+  authorize(...WORK_ORDER_ROLES),
+  getWorkOrderReassignSummary,
+);
 
 router.get(
   "/vendor/new-count",
@@ -481,7 +495,12 @@ router.post(
   createInspectionRequest,
 );
 
-router.get("/inspection-requests", protect, getInspectionRequests);
+router.get(
+  "/inspection-requests",
+  protect,
+  authorize(...WORK_ORDER_ROLES),
+  getInspectionRequests,
+);
 
 // Get Inspection Request by Building
 router.get(
@@ -566,7 +585,12 @@ router.post(
   createServiceAgreement,
 );
 
-router.get("/service-agreements", protect, getServiceAgreements);
+router.get(
+  "/service-agreements",
+  protect,
+  authorize(...WORK_ORDER_ROLES),
+  getServiceAgreements,
+);
 
 // Get Service agreement by Building
 router.get(

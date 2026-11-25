@@ -16,6 +16,8 @@ const AUDIT_ENTITY_TYPES = [
   "inspection_request",
   "note",
   "document",
+  "task",
+  "todo",
 ];
 
 // Every action the app logs

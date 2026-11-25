@@ -46,6 +46,17 @@ const resolveCompanyVendorIds = require("../../utils/resolveCompanyVendorIds");
 const buildCompanyScopeFilter = require("../../utils/buildCompanyScopeFilter");
 const { findAssignableCompany } = require("../../utils/contactCardScope");
 const {
+  isBuildingInScope,
+  getWorkOrderScope,
+  getServiceAgreementScope,
+  getInspectionScope,
+  withScope,
+  findWorkOrderInScope,
+  findServiceAgreementInScope,
+  findInspectionInScope,
+  ensureRepairEntityAccess,
+} = require("../../utils/repairScope");
+const {
   buildVendorWorkOrderMatch,
   buildVendorServiceAgreementMatch,
 } = require("./workOrderQueryBuilder");
@@ -92,6 +103,31 @@ const isValidVendorUser = async (vendorId) => {
   });
   return Boolean(exists);
 };
+
+/**
+ * Record-level team scope guard (internal users; Admin unscoped).
+ * Invalid id → 400, missing or out of scope → 404. Sends the error and
+ * returns false; run it before any side effect. `legacyShape` keeps the
+ * { success, message } body used by the close handlers.
+ */
+const ensureInScope = async (req, res, [finder, entity], id, legacyShape) => {
+  const fail = (message, code) =>
+    legacyShape
+      ? res.status(code).json({ success: false, message })
+      : sendError(res, message, code);
+  if (!mongoose.isValidObjectId(id)) {
+    fail(`Invalid ${entity.toLowerCase()} id`, 400);
+    return false;
+  }
+  if (!(await finder(req, id, "_id"))) {
+    fail(`${entity} not found`, 404);
+    return false;
+  }
+  return true;
+};
+const WO_GUARD = [findWorkOrderInScope, "Work order"];
+const SA_GUARD = [findServiceAgreementInScope, "Service agreement"];
+const IR_GUARD = [findInspectionInScope, "Inspection request"];
 
 /** First Mongoose validation message, for a clean 400 response. */
 const firstValidationMessage = (err) =>
@@ -437,10 +473,9 @@ exports.getWorkOrders = async (req, res) => {
         { building: { $in: buildingIds } },
       ];
 
-      // Merge with existing $or if needed
-      filter.$or = filter.$or
-        ? filter.$or.concat(searchConditions)
-        : searchConditions;
+      // Search must narrow, never widen, the team scope: AND it with the
+      // team $or instead of appending to it
+      filter.$and = (filter.$and || []).concat({ $or: searchConditions });
     }
 
     // Fetch work orders with pagination
@@ -530,10 +565,16 @@ exports.getVendorWorkOrders = async (req, res) => {
           name: "Completed",
         });
 
-        filter.$or = [
-          { status: "closed" },
-          completedStatus ? { dynamicStatus: completedStatus._id } : null,
-        ].filter(Boolean);
+        // Keep the vendor's own $or (vendor = self / invited) and AND the
+        // closed-or-completed condition with it — never replace it
+        filter.$and = [
+          {
+            $or: [
+              { status: "closed" },
+              completedStatus ? { dynamicStatus: completedStatus._id } : null,
+            ].filter(Boolean),
+          },
+        ];
       } else if (tab === "Declined") {
         const declinedStatus = await WODynamicStatus.findOne({
           name: "Declined",
@@ -929,6 +970,12 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
     }
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
 
     const hasCompanyFilter = company && company !== "All";
     if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
@@ -1024,6 +1071,13 @@ exports.getWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Internal users: team scope (vendors keep their own check below)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id))
+    )
+      return;
+
     const workOrder = await WorkOrder.findById(id)
       .populate({
         path: "building",
@@ -1045,6 +1099,24 @@ exports.getWorkOrder = async (req, res) => {
       .populate("assignedTo", "preferredName email");
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
+
+    // Vendors: only work orders offered/assigned to them (same rule as
+    // getServiceAgreementById: direct vendor or invited), or pooled to their
+    // company. Anything else looks like it doesn't exist.
+    if (req.user.role === "Vendor") {
+      const vendorId = req.user._id.toString();
+      const isDirectVendor = workOrder.vendor?._id?.toString() === vendorId;
+      const isInvitedVendor = workOrder.vendorResponses?.some(
+        (r) => r.user?.toString() === vendorId,
+      );
+      const isCompanyVendor =
+        Boolean(req.user.company) &&
+        workOrder.assignedCompany?._id?.toString() ===
+          req.user.company.toString();
+      if (!isDirectVendor && !isInvitedVendor && !isCompanyVendor) {
+        return sendError(res, "Work order not found", 404);
+      }
+    }
 
     let categoryName = null;
     if (workOrder.category) {
@@ -1083,6 +1155,8 @@ exports.getWorkOrder = async (req, res) => {
 exports.getWorkOrderReassignSummary = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
 
     const workOrder = await WorkOrder.findById(id)
       .select(
@@ -1130,6 +1204,8 @@ exports.updateWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
     const updateData = { ...req.body };
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
 
     if (updateData.dueDate) {
       validateFutureOrTodayDate(updateData.dueDate, "Due date");
@@ -1273,6 +1349,8 @@ exports.updateWorkOrderStatus = async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
 
     const workOrder = await WorkOrder.findByIdAndUpdate(
       id,
@@ -1896,6 +1974,8 @@ exports.reviewDueDateExtension = async (req, res) => {
       );
     }
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder || !workOrder.dueDateExtension) {
       return sendError(res, "No extension request found", 404);
@@ -1998,6 +2078,13 @@ exports.markWorkOrderCompleted = async (req, res) => {
     const { id } = req.params;
     const { note, keyReturnOption, invoiceOption, invoiceDescription } =
       req.body;
+
+    // Internal users: team scope (vendor path unchanged)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id))
+    )
+      return;
 
     const workOrder = await WorkOrder.findById(id).populate(
       "dynamicStatus",
@@ -2436,6 +2523,10 @@ exports.getWorkOrderTimeline = async (req, res) => {
     const skip = (page - 1) * limit;
     const includeMeta = req.query.includeMeta === "true";
 
+    // Internal team scope / vendor rule (same as GET /work-orders/:id)
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
+
     const workOrder = await WorkOrder.findById(workOrderId)
       .populate(
         "dueDateExtension.requestedBy",
@@ -2644,6 +2735,9 @@ exports.getVendorChatEntities = async (req, res) => {
 exports.deleteWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
@@ -2667,14 +2761,20 @@ exports.bulkDeleteWorkOrders = async (req, res) => {
     const { ids } = req.body;
     if (!ids?.length) return sendError(res, "No work order IDs provided", 400);
 
-    const workOrders = await WorkOrder.find({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getWorkOrderScope(req.user),
+    );
+
+    const workOrders = await WorkOrder.find(scopedFilter);
     for (const wo of workOrders) {
       if (wo.fileUrl) await deleteFile(wo.fileUrl);
       // ── REMINDER ENGINE: cancel reminders per entity ───────────────────
       await cancelAllReminders(wo._id);
     }
 
-    const result = await WorkOrder.deleteMany({ _id: { $in: ids } });
+    const result = await WorkOrder.deleteMany(scopedFilter);
     AuditService.logMany(workOrders.map((wo) => ({ entityType: "work_order", entityId: wo._id, action: "deleted", actionDetails: `Work order ${wo.workOrderNumber} deleted (bulk)`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
@@ -2690,6 +2790,13 @@ exports.closeWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    // Internal users: team scope (vendor path unchanged)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id, true))
+    )
+      return;
 
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) {
@@ -2747,6 +2854,8 @@ exports.reopenWorkOrder = async (req, res) => {
     const { id } = req.params;
     const { comments } = req.body;
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
 
     if (!workOrder) {
@@ -2785,8 +2894,18 @@ exports.bulkCloseWorkOrders = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await WorkOrder.find(
+        withScope({ _id: { $in: ids } }, await getWorkOrderScope(req.user)),
+      )
+        .select("_id")
+        .lean()
+    ).map((wo) => wo._id);
+
     const result = await WorkOrder.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -2795,7 +2914,7 @@ exports.bulkCloseWorkOrders = async (req, res) => {
         },
       },
     );
-    AuditService.logMany(ids.map((woId) => ({ entityType: "work_order", entityId: woId, action: "closed", actionDetails: "Work order closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
+    AuditService.logMany(inScopeIds.map((woId) => ({ entityType: "work_order", entityId: woId, action: "closed", actionDetails: "Work order closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -2827,6 +2946,8 @@ exports.reassignWorkOrder = async (req, res) => {
       return sendError(res, "targetType must be 'vendor' or 'company'", 400);
     }
     if (!assignTo) return sendError(res, "assignTo is required", 400);
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
 
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) return sendError(res, "Work order not found", 404);
@@ -3171,13 +3292,16 @@ exports.getInspectionRequests = async (req, res) => {
         ],
       }).distinct("_id");
 
-      filter.$or = [
-        { inspectionNumber: regex },
-        { inspectionType: regex },
-        { status: regex },
-        { "assignedTo.preferredName": regex },
-        { building: { $in: buildingIds } },
-      ];
+      // AND with the team scope ($or above) instead of overwriting it
+      filter.$and = (filter.$and || []).concat({
+        $or: [
+          { inspectionNumber: regex },
+          { inspectionType: regex },
+          { status: regex },
+          { "assignedTo.preferredName": regex },
+          { building: { $in: buildingIds } },
+        ],
+      });
     }
 
     const inspectionRequests = await InspectionRequest.find(filter)
@@ -3215,6 +3339,8 @@ exports.getInspectionRequests = async (req, res) => {
 exports.getInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
 
     const inspectionRequest = await InspectionRequest.findById(id)
       .populate({
@@ -3259,6 +3385,12 @@ exports.getInspectionRequestsByBuilding = async (req, res) => {
     } = req.query;
 
     if (!buildingId) return sendError(res, "Building ID is required", 400);
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
 
     const skip = (page - 1) * limit;
     const filter = { building: buildingId };
@@ -3315,6 +3447,8 @@ exports.updateInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
     const updateData = { ...req.body };
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
 
     if (updateData.dueDate) {
       validateFutureOrTodayDate(updateData.dueDate, "Due date");
@@ -3382,6 +3516,8 @@ exports.updateInspectionRequest = async (req, res) => {
 exports.confirmInspectionKeyReturn = async (req, res) => {
   const { id } = req.params;
 
+  if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
   const inspection = await InspectionRequest.findById(id);
   if (!inspection) return sendError(res, "Inspection not found", 404);
 
@@ -3404,8 +3540,9 @@ exports.confirmInspectionKeyReturn = async (req, res) => {
 exports.bulkConfirmInspectionKeyReturn = async (req, res) => {
   const { ids } = req.body;
 
+  // Team scope: out-of-scope ids are skipped (Admin unscoped)
   await InspectionRequest.updateMany(
-    { _id: { $in: ids } },
+    withScope({ _id: { $in: ids } }, await getInspectionScope(req.user)),
     {
       $set: {
         "keyReturn.status": "returned",
@@ -3423,6 +3560,8 @@ exports.closeInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id, true))) return;
 
     const inspectionRequest = await InspectionRequest.findById(id);
     if (!inspectionRequest) {
@@ -3460,8 +3599,18 @@ exports.bulkCloseInspectionRequests = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await InspectionRequest.find(
+        withScope({ _id: { $in: ids } }, await getInspectionScope(req.user)),
+      )
+        .select("_id")
+        .lean()
+    ).map((ir) => ir._id);
+
     const result = await InspectionRequest.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -3470,7 +3619,7 @@ exports.bulkCloseInspectionRequests = async (req, res) => {
         },
       },
     );
-    AuditService.logMany(ids.map((irId) => ({ entityType: "inspection_request", entityId: irId, action: "closed", actionDetails: "Inspection request closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
+    AuditService.logMany(inScopeIds.map((irId) => ({ entityType: "inspection_request", entityId: irId, action: "closed", actionDetails: "Inspection request closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -3490,6 +3639,8 @@ exports.reopenInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
 
     const inspection = await InspectionRequest.findById(id);
 
@@ -3532,6 +3683,9 @@ exports.reopenInspectionRequest = async (req, res) => {
 exports.deleteInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
     const inspectionRequest = await InspectionRequest.findByIdAndDelete(id);
 
     if (!inspectionRequest)
@@ -3561,8 +3715,14 @@ exports.bulkDeleteInspectionRequests = async (req, res) => {
       });
     }
 
-    const found = await InspectionRequest.find({ _id: { $in: ids } }).select("building inspectionNumber").lean().catch(() => []);
-    const result = await InspectionRequest.deleteMany({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getInspectionScope(req.user),
+    );
+
+    const found = await InspectionRequest.find(scopedFilter).select("building inspectionNumber").lean().catch(() => []);
+    const result = await InspectionRequest.deleteMany(scopedFilter);
     AuditService.logMany(found.map((ir) => ({ entityType: "inspection_request", entityId: ir._id, action: "deleted", actionDetails: `Inspection request ${ir.inspectionNumber} deleted (bulk)`, buildingId: ir.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
@@ -3905,6 +4065,13 @@ exports.getServiceAgreementById = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Internal users: team scope (vendors keep their own check below)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, SA_GUARD, id))
+    )
+      return;
+
     const serviceAgreement = await ServiceAgreement.findById(id)
       .populate({
         path: "building",
@@ -3997,6 +4164,12 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
     } = req.query;
 
     if (!buildingId) return sendError(res, "Building ID is required", 400);
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
 
     const hasCompanyFilter = company && company !== "All";
     if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
@@ -4068,6 +4241,8 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
 exports.getServiceAgreementReassignSummary = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
     const sa = await ServiceAgreement.findById(id)
       .select("serviceAgreementNumber category building status description")
@@ -4519,6 +4694,8 @@ exports.updateServiceAgreement = async (req, res) => {
     const { id } = req.params;
     const updateData = { ...req.body };
 
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     // Empty recurring schedule from the edit form means "no schedule"
     if ("recurringSchedule" in updateData) {
       updateData.recurringSchedule = toNullableEnum(
@@ -4658,6 +4835,9 @@ exports.updateServiceAgreement = async (req, res) => {
 exports.deleteServiceAgreement = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     const serviceAgreement = await ServiceAgreement.findByIdAndDelete(id);
 
     if (!serviceAgreement)
@@ -4687,12 +4867,18 @@ exports.bulkDeleteServiceAgreements = async (req, res) => {
     if (!ids?.length)
       return sendError(res, "No service agreement IDs provided", 400);
 
-    const agreements = await ServiceAgreement.find({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getServiceAgreementScope(req.user),
+    );
+
+    const agreements = await ServiceAgreement.find(scopedFilter);
     for (const sa of agreements) {
       if (sa.fileUrl) await deleteFile(sa.fileUrl);
     }
 
-    const result = await ServiceAgreement.deleteMany({ _id: { $in: ids } });
+    const result = await ServiceAgreement.deleteMany(scopedFilter);
     AuditService.logMany(agreements.map((sa) => ({ entityType: "service_agreement", entityId: sa._id, action: "deleted", actionDetails: `Service agreement ${sa.serviceAgreementNumber} deleted (bulk)`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
@@ -4712,6 +4898,8 @@ exports.closeServiceAgreement = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id, true))) return;
 
     const serviceAgreement = await ServiceAgreement.findById(id);
     if (!serviceAgreement) {
@@ -4751,8 +4939,21 @@ exports.bulkCloseServiceAgreements = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await ServiceAgreement.find(
+        withScope(
+          { _id: { $in: ids } },
+          await getServiceAgreementScope(req.user),
+        ),
+      )
+        .select("_id")
+        .lean()
+    ).map((sa) => sa._id);
+
     const result = await ServiceAgreement.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -4761,7 +4962,7 @@ exports.bulkCloseServiceAgreements = async (req, res) => {
         },
       },
     );
-    AuditService.logMany(ids.map((saId) => ({ entityType: "service_agreement", entityId: saId, action: "closed", actionDetails: "Service agreement closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
+    AuditService.logMany(inScopeIds.map((saId) => ({ entityType: "service_agreement", entityId: saId, action: "closed", actionDetails: "Service agreement closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -4781,6 +4982,8 @@ exports.reopenServiceAgreement = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
     const serviceAgreement = await ServiceAgreement.findById(id);
 
@@ -4836,6 +5039,8 @@ exports.reassignServiceAgreement = async (req, res) => {
       return sendError(res, "targetType must be 'vendor' or 'company'", 400);
     }
     if (!assignTo) return sendError(res, "assignTo is required", 400);
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
     const sa = await ServiceAgreement.findById(id);
     if (!sa) return sendError(res, "Service agreement not found", 404);

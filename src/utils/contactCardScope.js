@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Company = require("../models/ContactCards/Company");
+const Contact = require("../models/ContactCards/Contact");
 const Portfolio = require("../models/Portfolio");
 const Building = require("../models/Building");
 const resolveTeamUserIds = require("./resolveTeamUserIds");
@@ -62,6 +63,18 @@ const findCompanyInScope = async (req, id) => {
 };
 
 /**
+ * The contact if it is inside the caller's scope, otherwise null
+ * (same rule as the Contacts list; Admin unscoped).
+ */
+const findContactInScope = async (req, id) => {
+  if (!mongoose.isValidObjectId(id)) return null;
+  const scope = await getContactCardScope(req.user);
+  return Contact.findOne({ _id: id, ...(scope?.contactFilter || {}) })
+    .select("_id")
+    .lean();
+};
+
+/**
  * Company-only team scope (no portfolio queries) — for pickers/assignment.
  * Admin → null (no filter); everyone else → companies created by the team.
  */
@@ -89,6 +102,7 @@ const findAssignableCompany = async (user, id) => {
 module.exports = {
   getContactCardScope,
   findCompanyInScope,
+  findContactInScope,
   getCompanyScopeFilter,
   findAssignableCompany,
 };

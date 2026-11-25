@@ -17,6 +17,9 @@ const { REDACTED } = require("./redact");
 // field name → audit field it is recorded as (boolean presence only)
 const ATTACHMENT_FIELDS = { fileUrl: "attachment" };
 
+// Array fields recorded as a count only (e.g. 2 → 3) — never URLs / names
+const COUNT_ONLY_FIELDS = new Set(["attachments"]);
+
 // Free-text fields: "changed", never the text
 const TEXT_ONLY_FIELDS = new Set([
   "description",
@@ -62,6 +65,25 @@ const IR_AUDIT_FIELDS = [
   "status",
   "inspectionColour",
   "notes",
+];
+
+const TASK_AUDIT_FIELDS = [
+  "category",
+  "description",
+  "tags",
+  "assignedTo",
+  "dueDate",
+  "taskColor",
+  "attachments",
+];
+
+const TODO_AUDIT_FIELDS = [
+  "category",
+  "description",
+  "tags",
+  "assignedTo",
+  "todoColor",
+  "attachments",
 ];
 
 const isEmpty = (v) =>
@@ -120,6 +142,11 @@ const buildChange = (key, oldRaw, newRaw) => {
     return { field: ATTACHMENT_FIELDS[key], oldValue: oldHas, newValue: newHas };
   }
 
+  if (COUNT_ONLY_FIELDS.has(key)) {
+    const count = (v) => (Array.isArray(v) ? v.length : 0);
+    return { field: key, oldValue: count(oldRaw), newValue: count(newRaw) };
+  }
+
   if (TEXT_ONLY_FIELDS.has(key)) {
     return { field: key, oldValue: REDACTED, newValue: REDACTED };
   }
@@ -159,4 +186,6 @@ module.exports = {
   WO_AUDIT_FIELDS,
   SA_AUDIT_FIELDS,
   IR_AUDIT_FIELDS,
+  TASK_AUDIT_FIELDS,
+  TODO_AUDIT_FIELDS,
 };

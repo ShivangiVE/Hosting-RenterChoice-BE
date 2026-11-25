@@ -6,6 +6,7 @@ const Building = require("../models/Building");
 const { logAuditError } = require("./audit/safeLog");
 const { buildChangeSummary } = require("./audit/changeSummary");
 const { toPerformedBy, AUDIT_USER_FIELDS } = require("./audit/displayName");
+const { isRecordAuditType } = require("./audit/auditScope");
 
 
 const LEGACY_ACTIONS = {
@@ -89,7 +90,13 @@ const enrichAndEmitMany = (audits) => {
         await Audit.bulkWrite(updates, { ordered: false });
       }
 
-      const toEmit = resolved.filter((r) => r.buildingId || r.portfolioId);
+      // Building / portfolio rooms as before; record rows (WO / SA / IR /
+      // task / todo / company) ALSO go to their own "<type>:<id>" room,
+      // even when they have no building / portfolio
+      const toEmit = resolved.filter(
+        (r) =>
+          r.buildingId || r.portfolioId || isRecordAuditType(r.audit.entityType),
+      );
       if (!toEmit.length) return;
 
       let io;
@@ -138,6 +145,9 @@ const enrichAndEmitMany = (audits) => {
           const rooms = [];
           if (buildingId) rooms.push(`building:${buildingId}`);
           if (portfolioId) rooms.push(`portfolio:${portfolioId}`);
+          if (isRecordAuditType(audit.entityType) && audit.entityId) {
+            rooms.push(`${audit.entityType}:${audit.entityId}`);
+          }
 
           const performedBy = toPerformedBy(
             audit.performedBy,
