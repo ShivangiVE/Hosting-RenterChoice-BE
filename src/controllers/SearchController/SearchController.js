@@ -129,6 +129,8 @@ exports.globalSearch = async (req, res) => {
         title: doc.title,
         subtitle: doc.subtitle || null,
         route: entry.buildRoute(doc),
+        // Building rows only (undefined → omitted from JSON for other types)
+        buildingType: doc.buildingType,
       };
     });
 
