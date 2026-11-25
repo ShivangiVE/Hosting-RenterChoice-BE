@@ -32,6 +32,7 @@ const WO_AUDIT_FIELDS = [
   "workOrderType",
   "category",
   "building",
+  "unit",
   "description",
   "dueDate",
   "keyIssued",
@@ -45,6 +46,7 @@ const WO_AUDIT_FIELDS = [
 const SA_AUDIT_FIELDS = [
   "category",
   "building",
+  "unit",
   "description",
   "startDate",
   "endDate",
@@ -58,6 +60,7 @@ const SA_AUDIT_FIELDS = [
 const IR_AUDIT_FIELDS = [
   "inspectionType",
   "building",
+  "unit",
   "assignedTo",
   "keyIssued",
   "dueDate",

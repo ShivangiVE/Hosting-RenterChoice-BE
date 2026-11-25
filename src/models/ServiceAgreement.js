@@ -87,6 +87,12 @@ const serviceAgreementSchema = new mongoose.Schema(
       ref: "Building",
       required: true,
     },
+    // Optional unit inside a multi-unit `building` (building stays the parent)
+    unit: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
     description: { type: String, required: true },
 
     startDate: { type: Date, required: true },
@@ -155,5 +161,9 @@ const serviceAgreementSchema = new mongoose.Schema(
 
 serviceAgreementSchema.index({ recurringGroupId: 1, cycleNumber: 1 });
 serviceAgreementSchema.index({ building: 1, status: 1, createdAt: -1 });
+serviceAgreementSchema.index(
+  { unit: 1, status: 1, createdAt: -1 },
+  { partialFilterExpression: { unit: { $type: "objectId" } } },
+);
 
 module.exports = mongoose.model("ServiceAgreement", serviceAgreementSchema);

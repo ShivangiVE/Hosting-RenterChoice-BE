@@ -153,6 +153,57 @@ const ensurePortfolioInScope = async (req, res, portfolioId, options) => {
   return true;
 };
 
+/**
+ * Building a WO / SA / IR may be assigned to: valid id, exists, in the
+ * caller's team scope (Admin unscoped). Does not send — returns
+ * { ok: true } or { ok: false, status, message } so each handler keeps its
+ * own response shape and ordering.
+ */
+const resolveAssignableBuilding = async (req, buildingId) => {
+  if (!mongoose.isValidObjectId(buildingId)) {
+    return { ok: false, status: 400, message: "Invalid building id" };
+  }
+  const exists = await Building.exists({ _id: buildingId });
+  if (!exists || !(await isBuildingInScope(req.user, buildingId))) {
+    return { ok: false, status: 404, message: "Building not found" };
+  }
+  return { ok: true };
+};
+
+/**
+ * Unit a WO / SA / IR may be assigned to inside `buildingId`:
+ *   building valid / exists / in scope (unit scope comes from the parent),
+ *   building is a top-level Multi-Unit Building,
+ *   unit is an active (not deactivated) child of that building.
+ * Returns { ok: true, unitId } or { ok: false, status, message }.
+ */
+const resolveUnitAssignment = async (req, buildingId, unitId) => {
+  const buildingCheck = await resolveAssignableBuilding(req, buildingId);
+  if (!buildingCheck.ok) return buildingCheck;
+
+  if (!mongoose.isValidObjectId(unitId)) {
+    return { ok: false, status: 400, message: "Invalid unit id" };
+  }
+
+  const building = await Building.findById(buildingId)
+    .select("isMultiUnit parentBuilding")
+    .lean();
+  if (!building || building.isMultiUnit !== true || building.parentBuilding) {
+    return { ok: false, status: 400, message: "Building is not multi-unit" };
+  }
+
+  const unit = await Building.findOne({
+    _id: unitId,
+    parentBuilding: buildingId,
+    status: { $ne: "deactivated" },
+  })
+    .select("_id")
+    .lean();
+  if (!unit) return { ok: false, status: 404, message: "Unit not found" };
+
+  return { ok: true, unitId: unit._id };
+};
+
 module.exports = {
   getTeamIds,
   isPortfolioInScope,
@@ -160,4 +211,6 @@ module.exports = {
   ensurePortfolioInScope,
   isBuildingInScope,
   ensureBuildingInScope,
+  resolveAssignableBuilding,
+  resolveUnitAssignment,
 };

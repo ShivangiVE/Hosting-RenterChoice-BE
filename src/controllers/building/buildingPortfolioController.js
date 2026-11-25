@@ -5,6 +5,8 @@ const Portfolio = require("../../models/Portfolio");
 const User = require("../../models/User");
 const Contact = require("../../models/ContactCards/Contact");
 const WorkOrder = require("../../models/WorkOrder");
+const ServiceAgreement = require("../../models/ServiceAgreement");
+const InspectionRequestModel = require("../../models/InspectionRequest");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const AuditService = require("../../services/auditService");
 const { diffFormDoc } = require("../../services/audit/diffFields");
@@ -855,6 +857,28 @@ exports.deleteBuilding = async (req, res) => {
           res,
           `Cannot delete this building — ${unitCount} unit(s) are still attached. Delete or reassign the units first.`,
           400,
+        );
+      }
+    }
+
+    // Unit only: block while any non-closed WO / SA / IR is assigned to it
+    if (building.parentBuilding) {
+      const openOnUnit = { unit: building._id, status: { $ne: "closed" } };
+      const [hasWO, hasSA, hasIR] = await Promise.all([
+        WorkOrder.exists(openOnUnit),
+        ServiceAgreement.exists(openOnUnit),
+        InspectionRequestModel.exists(openOnUnit),
+      ]);
+      const blocking = [
+        hasWO && "work orders",
+        hasSA && "service agreements",
+        hasIR && "inspection requests",
+      ].filter(Boolean);
+      if (blocking.length) {
+        return sendError(
+          res,
+          `This unit has open ${blocking.join(" / ")}`,
+          409,
         );
       }
     }

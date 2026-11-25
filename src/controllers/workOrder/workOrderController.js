@@ -75,6 +75,11 @@ const {
 } = require("../../services/workOrderReminderService");
 const AuditService = require("../../services/auditService");
 const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
+const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
+const {
+  resolveAssignableBuilding,
+  resolveUnitAssignment,
+} = require("../../utils/buildingScope");
 
 /**
  * Company assignment guard: the company must be a valid id, active and in the
@@ -152,6 +157,77 @@ const toNullableEnum = (value) =>
         value === "undefined"
       ? null
       : value;
+
+/**
+ * Create path — building + optional unit for a WO / SA / IR.
+ * Flag OFF: no checks at all (today's behaviour), unit is never stored.
+ * Flag ON:  building (when sent) must be valid / exist / be in scope; a
+ *           non-empty unit is validated with resolveUnitAssignment.
+ * Returns { ok: true, unit } or { ok: false, status, message }. No side effects.
+ */
+const resolveCreateLocation = async (req, building, rawUnit) => {
+  if (!UNIT_LEVEL_ASSIGNMENT) return { ok: true, unit: null };
+
+  // Missing building is left to the schema's own "required" message
+  if (building) {
+    const buildingCheck = await resolveAssignableBuilding(req, building);
+    if (!buildingCheck.ok) return buildingCheck;
+  }
+
+  const unit = toNullableEnum(rawUnit);
+  if (unit == null) return { ok: true, unit: null };
+  if (!building) {
+    return { ok: false, status: 400, message: "Please select a building" };
+  }
+
+  const unitCheck = await resolveUnitAssignment(req, building, unit);
+  return unitCheck.ok ? { ok: true, unit: unitCheck.unitId } : unitCheck;
+};
+
+/**
+ * Update path — normalises `building` / `unit` in `updateData` (mutated)
+ * against the current record. Run before any side effect.
+ * Flag OFF: `unit` is stripped; `building` handled exactly as today.
+ * Flag ON:
+ *   building changed     → validated; unit cleared unless a valid unit for
+ *                          the new building is sent
+ *   unit "" / "null"     → cleared
+ *   unit sent            → validated against the (new or current) building
+ * Returns { ok: true } or { ok: false, status, message }.
+ */
+const applyLocationUpdate = async (req, updateData, current) => {
+  if (!UNIT_LEVEL_ASSIGNMENT) {
+    delete updateData.unit;
+    return { ok: true };
+  }
+
+  const has = (key) => Object.prototype.hasOwnProperty.call(updateData, key);
+  const currentBuilding = current.building ? String(current.building) : "";
+  const nextBuilding = has("building")
+    ? String(updateData.building ?? "")
+    : currentBuilding;
+  const buildingChanged = has("building") && nextBuilding !== currentBuilding;
+
+  if (buildingChanged) {
+    const buildingCheck = await resolveAssignableBuilding(req, nextBuilding);
+    if (!buildingCheck.ok) return buildingCheck;
+  }
+
+  if (has("unit")) {
+    const unit = toNullableEnum(updateData.unit);
+    if (unit == null) {
+      updateData.unit = null;
+    } else {
+      const unitCheck = await resolveUnitAssignment(req, nextBuilding, unit);
+      if (!unitCheck.ok) return unitCheck;
+      updateData.unit = unitCheck.unitId;
+    }
+  } else if (buildingChanged) {
+    updateData.unit = null;
+  }
+
+  return { ok: true };
+};
 
 // Peek next sequence number without incrementing
 exports.getNextCounterValue = async (req, res) => {
@@ -245,6 +321,10 @@ exports.createWorkOrder = async (req, res) => {
       }));
     }
 
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     // Number is taken only after everything above passed and the WO is valid
     const workOrder = await createWithSequence(
       WorkOrder,
@@ -253,6 +333,7 @@ exports.createWorkOrder = async (req, res) => {
         workOrderType,
         category,
         building,
+        unit: location.unit,
         description,
         assignmentType,
         assignedCompany: assignmentType === "company" ? company : undefined,
@@ -1213,6 +1294,10 @@ exports.updateWorkOrder = async (req, res) => {
 
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) return sendError(res, "Work order not found", 404);
+
+    // Building / unit — before any file side effect and both update branches
+    const location = await applyLocationUpdate(req, updateData, workOrder);
+    if (!location.ok) return sendError(res, location.message, location.status);
 
     if (req.body.removeExistingFile === "true" && workOrder.fileUrl) {
       await deleteFile(workOrder.fileUrl);
@@ -3065,6 +3150,10 @@ exports.createInspectionRequest = async (req, res) => {
       status: keyIssued ? "pending" : "not_issued",
     };
 
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     // Number is taken only after the request is valid
     const inspectionRequest = await createWithSequence(
       InspectionRequest,
@@ -3072,6 +3161,7 @@ exports.createInspectionRequest = async (req, res) => {
         inspectionNumber: PENDING_NUMBER,
         inspectionType,
         building,
+        unit: location.unit,
         notes,
         assignedTo: assignedTo || undefined,
         keyIssued: keyIssued || false,
@@ -3469,6 +3559,10 @@ exports.updateInspectionRequest = async (req, res) => {
     const oldRequest = await InspectionRequest.findById(id);
     if (!oldRequest) return sendError(res, "Inspection request not found", 404);
 
+    // Building / unit — before the update
+    const location = await applyLocationUpdate(req, updateData, oldRequest);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     //  STEP 2: Check if assignee is actually changing
     const oldAssignedTo = oldRequest.assignedTo?.toString();
     const newAssignedTo = updateData.assignedTo?.toString();
@@ -3812,6 +3906,10 @@ exports.createServiceAgreement = async (req, res) => {
       ).startDate;
     }
 
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     // Validate → upload file → take number → save
     const serviceAgreement = await createWithSequence(
       ServiceAgreement,
@@ -3825,6 +3923,7 @@ exports.createServiceAgreement = async (req, res) => {
         nextCycleStartDate,
         category: resolvedCategory,
         building,
+        unit: location.unit,
         description,
         startDate,
         endDate,
@@ -4710,6 +4809,14 @@ exports.updateServiceAgreement = async (req, res) => {
     const serviceAgreement = await ServiceAgreement.findById(id);
     if (!serviceAgreement)
       return sendError(res, "Service agreement not found", 404);
+
+    // Building / unit — before any file side effect and both update branches
+    const location = await applyLocationUpdate(
+      req,
+      updateData,
+      serviceAgreement,
+    );
+    if (!location.ok) return sendError(res, location.message, location.status);
 
     if (updateData.startDate || updateData.endDate) {
       if (updateData.endDate) {
