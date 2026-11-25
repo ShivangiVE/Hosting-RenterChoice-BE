@@ -8,7 +8,58 @@ const { uploadFile, deleteFile } = require("../../utils/storageService");
 const Todo = require("../../models/tasks/Todo");
 const { createNotification } = require("../../services/notificationService");
 const { getIO } = require("../../../socket");
-const resolveTeamUserIds = require("../../utils/resolveTeamUserIds");
+const {
+  getTaskScope,
+  withTeamScope,
+  ensureTaskInScope,
+} = require("../../utils/taskScope");
+const AuditService = require("../../services/auditService");
+const {
+  diffFields,
+  TASK_AUDIT_FIELDS,
+} = require("../../services/audit/diffFields");
+
+// Fields the edit modals send (EditTaskModal / MyTasks / by-tags pages);
+// status, createdBy, completedAt, closingComments and reopen* only change
+// through their own endpoints
+const TASK_EDITABLE_FIELDS = [
+  "category",
+  "description",
+  "tags",
+  "assignedTo",
+  "dueDate",
+  "taskColor",
+];
+// Only well-formed building / portfolio tags are stored; anything else
+// (e.g. "building:undefined") is silently dropped
+const TAG_PATTERN = /^(building|portfolio):[0-9a-fA-F]{24}$/;
+const cleanTags = (tags) => {
+  if (tags === undefined || tags === null) return tags;
+  const list = Array.isArray(tags) ? tags : [tags];
+  return list.filter((t) => typeof t === "string" && TAG_PATTERN.test(t));
+};
+
+const pickFields = (src, keys) =>
+  keys.reduce(
+    (out, key) => (src[key] !== undefined ? { ...out, [key]: src[key] } : out),
+    {},
+  );
+
+// Audit (fire-and-forget — never awaited, never fails the request).
+// No building/portfolio hints: task rows stay off those feeds.
+const taskLabel = (task) => task?.taskNumber || "Task";
+const taskAuditEntry = (req, task, action, actionDetails, changes = []) => ({
+  entityType: "task",
+  entityId: task._id,
+  action,
+  actionDetails,
+  changes,
+  performedBy: req.user._id,
+  ipAddress: req.ip,
+  userAgent: req.get("User-Agent"),
+});
+const auditTask = (...args) =>
+  AuditService.logActivity(taskAuditEntry(...args)).catch(() => {});
 
 // Increment counter
 const getNextSequence = async (sequenceName) => {
@@ -72,7 +123,7 @@ exports.createTask = async (req, res) => {
       taskNumber: "PENDING",
       category,
       description,
-      tags,
+      tags: cleanTags(tags),
       assignedTo,
       dueDate: dueDate || undefined,
       taskColor: taskColor || undefined,
@@ -115,6 +166,7 @@ exports.createTask = async (req, res) => {
     task.taskNumber = formatSequence("TASK", sequence);
 
     await task.save();
+    auditTask(req, task, "created", `${taskLabel(task)} created`);
 
     sendSuccess(res, "Task created successfully", { task }, 201);
 
@@ -155,16 +207,10 @@ exports.getTasks = async (req, res) => {
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
 
-    const allowedUserIds = await resolveTeamUserIds(req.user);
+    // Team scope is ANDed at query time, so ?user / myView stay inside it
+    const teamScope = await getTaskScope(req.user);
 
     let filter = {};
-
-    if (allowedUserIds !== null) {
-      filter.$or = [
-        { createdBy: { $in: allowedUserIds } },
-        { assignedTo: { $in: allowedUserIds } },
-      ];
-    }
 
     const {
       category,
@@ -207,6 +253,8 @@ exports.getTasks = async (req, res) => {
     else if (user) {
       filter.$or = [{ assignedTo: user }, { createdBy: user }];
     }
+
+    filter = withTeamScope(filter, teamScope);
 
     const [tasks, total] = await Promise.all([
       Task.find(filter)
@@ -256,7 +304,7 @@ exports.getTasksByTags = async (req, res) => {
     // Prefix each tag with tagType
     const prefixedTags = tagArray.map((tag) => `${tagType}:${tag}`);
 
-    const filter = {
+    let filter = {
       tags: { $in: prefixedTags },
     };
 
@@ -273,6 +321,9 @@ exports.getTasksByTags = async (req, res) => {
     if (req.query.status) {
       filter.status = req.query.status;
     }
+
+    // Team scope (Admin unscoped)
+    filter = withTeamScope(filter, await getTaskScope(req.user));
 
     const [tasks, total] = await Promise.all([
       Task.find(filter)
@@ -312,6 +363,8 @@ exports.getTaskDetails = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureTaskInScope(req, res, id))) return;
+
     const task = await Task.findById(id)
       .populate("category", "name")
       .populate("assignedTo", "preferredName email")
@@ -343,7 +396,17 @@ exports.getTaskDetails = async (req, res) => {
 exports.updateTask = async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData = { ...req.body };
+
+    if (!(await ensureTaskInScope(req, res, id))) return;
+
+    // Whitelist: only the editable fields (+ the attachments keep-list)
+    const updateData = pickFields(req.body, [
+      ...TASK_EDITABLE_FIELDS,
+      "existingAttachments",
+    ]);
+    if (updateData.tags !== undefined) {
+      updateData.tags = cleanTags(updateData.tags);
+    }
 
     // Empty select → "" → keep the current value instead of crashing.
     if (updateData.assignedTo === "") delete updateData.assignedTo;
@@ -435,6 +498,21 @@ exports.updateTask = async (req, res) => {
       .populate("assignedTo", "preferredName email")
       .populate("createdBy", "preferredName email");
 
+    // Audit: only fields that actually changed; reassignment → "assigned"
+    if (task) {
+      const changes = diffFields(existingTask, task, TASK_AUDIT_FIELDS);
+      if (changes.length) {
+        const reassigned = changes.some((c) => c.field === "assignedTo");
+        auditTask(
+          req,
+          task,
+          reassigned ? "assigned" : "updated",
+          `${taskLabel(task)} ${reassigned ? "reassigned" : "updated"}`,
+          changes,
+        );
+      }
+    }
+
     sendSuccess(res, "Task updated successfully", { task });
 
     const newAssignee = updateData.assignedTo;
@@ -477,6 +555,8 @@ exports.closeTask = async (req, res) => {
     const { id } = req.params;
     const { closingComments } = req.body;
 
+    if (!(await ensureTaskInScope(req, res, id))) return;
+
     const task = await Task.findById(id);
     if (!task) return sendError(res, "Task not found", 404);
 
@@ -493,10 +573,22 @@ exports.closeTask = async (req, res) => {
       return sendError(res, "Task is already closed", 400);
     }
 
+    const before = {
+      status: task.status,
+      closingComments: task.closingComments,
+    };
     task.status = "Completed";
     task.completedAt = new Date();
     if (closingComments) task.closingComments = closingComments;
     await task.save();
+    // closingComments is text-only in the diff ("changed", never the text)
+    auditTask(
+      req,
+      task,
+      "completed",
+      `${taskLabel(task)} closed`,
+      diffFields(before, task, ["status", "closingComments"]),
+    );
 
     return sendSuccess(res, "Task closed successfully", { task });
   } catch (err) {
@@ -513,8 +605,12 @@ exports.bulkCloseTasks = async (req, res) => {
       return sendError(res, "No tasks selected for bulk close", 400);
     }
 
-    const tasks = await Task.find({ _id: { $in: taskIds } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const tasks = await Task.find(
+      withTeamScope({ _id: { $in: taskIds } }, await getTaskScope(req.user)),
+    );
     const results = [];
+    const auditEntries = [];
 
     for (const task of tasks) {
       if (
@@ -538,11 +634,24 @@ exports.bulkCloseTasks = async (req, res) => {
         continue;
       }
 
+      const before = {
+        status: task.status,
+        closingComments: task.closingComments,
+      };
       task.status = "Completed";
       task.completedAt = new Date();
       task.closingComments =
         "Note: To add comments, please close tasks individually.";
       await task.save();
+      auditEntries.push(
+        taskAuditEntry(
+          req,
+          task,
+          "completed",
+          `${taskLabel(task)} closed (bulk)`,
+          diffFields(before, task, ["status", "closingComments"]),
+        ),
+      );
 
       results.push({
         taskId: task._id,
@@ -550,6 +659,8 @@ exports.bulkCloseTasks = async (req, res) => {
         message: "Task closed successfully",
       });
     }
+    // One batched write, only for tasks actually closed
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk close operation completed", { results });
   } catch (err) {
@@ -563,6 +674,8 @@ exports.reopenTask = async (req, res) => {
     const { id } = req.params;
     const { comments } = req.body;
 
+    if (!(await ensureTaskInScope(req, res, id))) return;
+
     const task = await Task.findById(id);
     if (!task) return sendError(res, "Task not found", 404);
 
@@ -570,6 +683,10 @@ exports.reopenTask = async (req, res) => {
       return sendError(res, "Only completed tasks can be reopened", 400);
     }
 
+    const before = {
+      status: task.status,
+      reopenComments: task.reopenComments,
+    };
     task.status = "In Progress";
     task.completedAt = null;
     task.closingComments = null;
@@ -579,6 +696,14 @@ exports.reopenTask = async (req, res) => {
     task.reopenedBy = req.user._id;
 
     await task.save();
+    // reopenComments is text-only in the diff ("changed", never the text)
+    auditTask(
+      req,
+      task,
+      "reopened",
+      `${taskLabel(task)} reopened`,
+      diffFields(before, task, ["status", "reopenComments"]),
+    );
 
     return sendSuccess(res, "Task reopened successfully", { task });
   } catch (err) {
@@ -590,6 +715,8 @@ exports.reopenTask = async (req, res) => {
 exports.deleteTask = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureTaskInScope(req, res, id))) return;
 
     // Find the task first
     const task = await Task.findById(id);
@@ -607,6 +734,7 @@ exports.deleteTask = async (req, res) => {
     }
 
     await Task.findByIdAndDelete(id);
+    auditTask(req, task, "deleted", `${taskLabel(task)} deleted`);
     return sendSuccess(res, "Task deleted successfully");
   } catch (err) {
     return sendError(res, err.message || "Failed to delete task", 500);
@@ -621,9 +749,13 @@ exports.bulkDeleteTasks = async (req, res) => {
       return sendError(res, "No tasks selected for bulk delete", 400);
     }
 
-    const tasks = await Task.find({ _id: { $in: taskIds } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const tasks = await Task.find(
+      withTeamScope({ _id: { $in: taskIds } }, await getTaskScope(req.user)),
+    );
 
     const results = [];
+    const auditEntries = [];
 
     for (const task of tasks) {
       // Security check: only creator can delete
@@ -641,12 +773,17 @@ exports.bulkDeleteTasks = async (req, res) => {
       }
 
       await Task.findByIdAndDelete(task._id);
+      auditEntries.push(
+        taskAuditEntry(req, task, "deleted", `${taskLabel(task)} deleted (bulk)`),
+      );
       results.push({
         taskId: task._id,
         status: "success",
         message: "Task deleted successfully",
       });
     }
+    // One batched write, only for tasks actually deleted
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk delete operation completed", { results });
   } catch (err) {

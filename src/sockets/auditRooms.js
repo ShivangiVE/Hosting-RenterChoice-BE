@@ -1,4 +1,6 @@
-// Authorised audit rooms: building:<id> / portfolio:<id>.
+// Authorised audit rooms: building:<id> / portfolio:<id> (context feeds) and
+// work_order / service_agreement / inspection_request / task / todo /
+// company:<id> (record feeds) — every type in LIVE_AUDIT_ENTITY_TYPES.
 // Same role + team scope as GET /api/audits. A socket that fails any check
 // gets ack({ ok: false }) and is never joined.
 const {

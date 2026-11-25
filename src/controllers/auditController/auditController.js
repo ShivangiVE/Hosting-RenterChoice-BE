@@ -1,5 +1,9 @@
 const AuditService = require("../../services/auditService");
 const { sendSuccess, sendError } = require("../../utils/response");
+const {
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+} = require("../../utils/buildingScope");
 
 // Get audit summary with filters
 exports.getAuditSummary = async (req, res) => {
@@ -13,6 +17,13 @@ exports.getAuditSummary = async (req, res) => {
       endDate,
       action,
     } = req.query;
+
+    // Building / portfolio audit → same team scope as their by-ID endpoints
+    if (entityType === "building") {
+      if (!(await ensureBuildingInScope(req, res, entityId))) return;
+    } else if (entityType === "portfolio") {
+      if (!(await ensurePortfolioInScope(req, res, entityId))) return;
+    }
 
     const result = await AuditService.getAuditTrail({
       entityType,
@@ -35,6 +46,8 @@ exports.getBuildingAudit = async (req, res) => {
   try {
     const { buildingId } = req.params;
     const { page = 1, limit = 10, startDate, endDate, action } = req.query;
+
+    if (!(await ensureBuildingInScope(req, res, buildingId))) return;
 
     console.log(`Fetching audit for building: ${buildingId}`);
 
@@ -60,6 +73,8 @@ exports.getPortfolioAudit = async (req, res) => {
   try {
     const { portfolioId } = req.params;
     const { page = 1, limit = 10, startDate, endDate, action } = req.query;
+
+    if (!(await ensurePortfolioInScope(req, res, portfolioId))) return;
 
     console.log(`Fetching audit for portfolio: ${portfolioId}`);
 
