@@ -284,6 +284,7 @@ const searchEntityRegistry = {
     project: {
       title: addressOr("$formData.address", "$buildingAbbreviation"),
       // subtitle: "$formData.city",
+      buildingType: "$formData.buildingType",
     },
     buildRoute: (doc) => `/buildings/${doc._id}`,
   },
