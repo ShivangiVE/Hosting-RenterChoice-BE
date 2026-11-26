@@ -46,6 +46,17 @@ const vendorResponseSchema = new mongoose.Schema(
   { _id: false },
 );
 
+// Uploaded file (up to 5 per work order; fileUrl mirrors the first one)
+const attachmentSchema = new mongoose.Schema({
+  url: { type: String, required: true },
+  key: { type: String },
+  name: { type: String },
+  mimeType: { type: String },
+  size: { type: Number },
+  uploadedAt: { type: Date },
+  uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+});
+
 const workOrderSchema = new mongoose.Schema(
   {
     workOrderNumber: { type: String, required: true, unique: true },
@@ -104,6 +115,7 @@ const workOrderSchema = new mongoose.Schema(
     dueDateExtensionHistory: [extensionSchema],
 
     fileUrl: { type: String },
+    attachments: { type: [attachmentSchema], default: [] },
     keyReturn: {
       status: {
         type: String,

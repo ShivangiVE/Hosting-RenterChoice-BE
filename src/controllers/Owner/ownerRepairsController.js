@@ -9,6 +9,11 @@ const { sendSuccess, sendError } = require("../../utils/response");
 const { getOwnerDocumentScope } = require("../../utils/ownerDocumentScope");
 const { findWorkOrderInScope } = require("../../utils/repairScope");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
+const {
+  buildAttachment,
+  replaceLegacyAttachment,
+  syncFileUrl,
+} = require("../../utils/repairAttachments");
 const { createWithSequence, PENDING_NUMBER } = require("../../utils/sequence");
 const {
   createNotification,
@@ -569,11 +574,12 @@ exports.createOwnerWorkOrder = async (req, res) => {
         },
         // Upload only once the request is known to be valid
         afterValidate: async (doc) => {
-          if (req.file)
-            doc.fileUrl = await uploadFile(
-              req.file,
-              "uploads/Repair/workOrders",
-            );
+          if (req.file) {
+            const url = await uploadFile(req.file, "uploads/Repair/workOrders");
+            // Single file → attachments[0]; fileUrl mirrors it
+            doc.attachments = [buildAttachment(req.file, url, req.user._id)];
+            syncFileUrl(doc);
+          }
         },
       },
     );
@@ -631,7 +637,7 @@ exports.updateOwnerWorkOrder = async (req, res) => {
 
     // Cheap pre-check so we never upload a file for a request that can't change
     const current = await WorkOrder.findOne(editableFilter(id, ownerId))
-      .select("fileUrl")
+      .select("fileUrl attachments")
       .lean();
     if (!current) {
       discardUpload(req);
@@ -643,7 +649,14 @@ exports.updateOwnerWorkOrder = async (req, res) => {
     }
 
     const $set = { category: input.category, description: input.description };
-    if (newFileUrl) $set.fileUrl = newFileUrl;
+    if (newFileUrl) {
+      // Replaces the fileUrl attachment in the same position; fileUrl mirrors attachments[0]
+      $set.attachments = replaceLegacyAttachment(
+        current,
+        buildAttachment(req.file, newFileUrl, ownerId),
+      );
+      $set.fileUrl = $set.attachments[0].url;
+    }
 
     // Atomic: fails if the team approved/rejected it in the meantime
     const updated = await WorkOrder.findOneAndUpdate(

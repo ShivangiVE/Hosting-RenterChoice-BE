@@ -21,6 +21,8 @@ process.on("unhandledRejection", (reason) => {
 });
 
 const server = http.createServer(app);
+// Large attachment uploads (up to 150 MB) need longer than Node's 5 min default
+server.requestTimeout = 10 * 60 * 1000;
 
 // connectDB().then(() => {
 //   socket.init(server);
