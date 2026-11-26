@@ -12,6 +12,6 @@
  * true  → `building` is validated (valid id, exists, in team scope) and an
  *         optional `unit` is validated with resolveUnitAssignment.
  */
-const UNIT_LEVEL_ASSIGNMENT = false;
+const UNIT_LEVEL_ASSIGNMENT = true;
 
 module.exports = { UNIT_LEVEL_ASSIGNMENT };

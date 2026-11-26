@@ -143,6 +143,7 @@ const searchEntityRegistry = {
         { workOrderNumber: regex },
         { description: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [
@@ -175,6 +176,7 @@ const searchEntityRegistry = {
         { serviceAgreementNumber: regex },
         { description: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [
@@ -211,6 +213,7 @@ const searchEntityRegistry = {
         { inspectionNumber: regex },
         { inspectionType: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [

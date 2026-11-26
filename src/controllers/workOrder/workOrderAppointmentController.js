@@ -46,10 +46,16 @@ exports.getEligibleWorkOrdersForScheduling = async (req, res) => {
     };
 
     const workOrders = await WorkOrder.find(filter)
-      .select("workOrderNumber building dueDate dynamicStatus vendorResponse")
+      .select(
+        "workOrderNumber building unit dueDate dynamicStatus vendorResponse",
+      )
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
+      })
+      .populate({
+        path: "unit",
+        select: "unitNumber buildingAbbreviation formData.address",
       })
       .populate("dynamicStatus", "name")
       .sort({ dueDate: 1, createdAt: -1 })

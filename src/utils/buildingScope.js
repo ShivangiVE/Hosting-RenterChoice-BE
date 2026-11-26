@@ -43,13 +43,16 @@ const isPortfolioInScope = async (
   }
 
   if (allowClerkAssigned && user.role === "InspectionClerk") {
-    const buildingIds = await Building.find({ portfolio: portfolioId }).distinct(
-      "_id",
-    );
+    const buildingIds = await Building.find({
+      portfolio: portfolioId,
+    }).distinct("_id");
     if (!buildingIds.length) return false;
     return Boolean(
       await InspectionRequest.exists({
-        building: { $in: buildingIds },
+        $or: [
+          { building: { $in: buildingIds } },
+          { unit: { $in: buildingIds } },
+        ],
         assignedTo: user._id,
       }),
     );
@@ -112,7 +115,7 @@ const isBuildingInScope = async (
   if (allowClerkAssigned && user.role === "InspectionClerk") {
     return Boolean(
       await InspectionRequest.exists({
-        building: buildingId,
+        $or: [{ building: buildingId }, { unit: buildingId }],
         assignedTo: user._id,
       }),
     );
@@ -204,7 +207,17 @@ const resolveUnitAssignment = async (req, buildingId, unitId) => {
   return { ok: true, unitId: unit._id };
 };
 
+const buildBuildingOrUnitMatch = async (buildingId) => {
+  const building = await Building.findById(buildingId)
+    .select("parentBuilding")
+    .lean();
+  return building?.parentBuilding
+    ? { $or: [{ unit: buildingId }, { building: buildingId }] }
+    : { building: buildingId };
+};
+
 module.exports = {
+  buildBuildingOrUnitMatch,
   getTeamIds,
   isPortfolioInScope,
   getPortfolioScopeFilter,

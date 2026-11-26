@@ -79,7 +79,46 @@ const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
 const {
   resolveAssignableBuilding,
   resolveUnitAssignment,
+  buildBuildingOrUnitMatch,
 } = require("../../utils/buildingScope");
+
+// Unit display data (additive `unit` field; null for building-level records)
+const UNIT_SELECT = "unitNumber buildingAbbreviation formData.address";
+const UNIT_POPULATE = { path: "unit", select: UNIT_SELECT };
+// Vendor views also need the unit's key / lock code (see applyUnitKeyAccess)
+const VENDOR_UNIT_POPULATE = {
+  path: "unit",
+  select: `${UNIT_SELECT} formData.keyNumber formData.lockCode`,
+};
+
+const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+
+/**
+ * Vendor key / lock for a unit-level WO: the unit's keyNumber / lockCode
+ * replace the parent's in `building.formData`, each falling back to the
+ * parent's value when the unit's is empty. Building-level WOs (no populated
+ * unit) are returned untouched. Takes a plain object; copies `building`
+ * instead of mutating it (populate may share one object between rows).
+ */
+const applyUnitKeyAccess = (wo) => {
+  const unitForm = wo?.unit?.formData;
+  const buildingForm = wo?.building?.formData;
+  if (!unitForm || !buildingForm) return wo;
+
+  const overrides = {};
+  ["keyNumber", "lockCode"].forEach((key) => {
+    if (hasValue(unitForm[key])) overrides[key] = unitForm[key];
+  });
+  if (!Object.keys(overrides).length) return wo;
+
+  return {
+    ...wo,
+    building: {
+      ...wo.building,
+      formData: { ...buildingForm, ...overrides },
+    },
+  };
+};
 
 /**
  * Company assignment guard: the company must be a valid id, active and in the
@@ -561,6 +600,7 @@ exports.getWorkOrders = async (req, res) => {
 
     // Fetch work orders with pagination
     const workOrders = await WorkOrder.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -826,6 +866,7 @@ exports.getVendorWorkOrders = async (req, res) => {
         "building",
         "formData.address formData.fullAddress formData.city formData.keyNumber formData.lockCode buildingAbbreviation status",
       )
+      .populate(VENDOR_UNIT_POPULATE)
       .populate("category", "name")
       .populate("dynamicStatus", "name")
       .sort(sortQuery)
@@ -857,7 +898,7 @@ exports.getVendorWorkOrders = async (req, res) => {
         wo.status === "open" && !["Completed", "Declined"].includes(dyn);
 
       return {
-        ...wo.toObject(),
+        ...applyUnitKeyAccess(wo.toObject()),
         canEditStatus: canEdit,
       };
     });
@@ -971,8 +1012,9 @@ exports.getVendorEntities = async (req, res) => {
       {
         path: "building",
         select:
-          "formData.address formData.fullAddress formData.city formData.keyNumber formData.lockCode buildingAbbreviation status",
+          "formData.address formData.fullAddress formData.city formData.buildingName formData.keyNumber formData.lockCode buildingAbbreviation status",
       },
+      VENDOR_UNIT_POPULATE,
       { path: "dynamicStatus", select: "name" },
     ]);
     // WO category is stored as a Category id string — resolve to its name (SA rows already store the name)
@@ -1015,7 +1057,7 @@ exports.getVendorEntities = async (req, res) => {
       const dyn = entity.dynamicStatus?.name || "";
       const canEditStatus =
         entity.status === "open" && !["Completed", "Declined"].includes(dyn);
-      return { ...entity, category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
+      return { ...applyUnitKeyAccess(entity), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
     });
 
     return sendSuccess(res, "Vendor entities fetched", {
@@ -1064,7 +1106,8 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     // Status (primary: open/closed)
     if (status && status !== "All") {
@@ -1113,6 +1156,7 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     // Fetch work orders
     const [workOrders, total] = await Promise.all([
       WorkOrder.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -1163,12 +1207,16 @@ exports.getWorkOrder = async (req, res) => {
       .populate({
         path: "building",
         select:
-          "buildingAbbreviation formData.address formData.keyNumber formData.lockCode portfolio status",
+          "buildingAbbreviation formData.address formData.city formData.buildingName formData.keyNumber formData.lockCode portfolio status",
         populate: {
           path: "portfolio",
           select: "portfolioAbbreviation formData.name",
         },
       })
+      // Vendors also get the unit's key / lock (applyUnitKeyAccess below)
+      .populate(
+        req.user.role === "Vendor" ? VENDOR_UNIT_POPULATE : UNIT_POPULATE,
+      )
       .populate({
         path: "vendor",
         select: "technicianName email company",
@@ -1208,7 +1256,10 @@ exports.getWorkOrder = async (req, res) => {
         categoryName = workOrder.category;
       }
     }
-    const woObj = workOrder.toObject();
+    const woObj =
+      req.user.role === "Vendor"
+        ? applyUnitKeyAccess(workOrder.toObject())
+        : workOrder.toObject();
     const assignedToDisplay =
       woObj.assignedTo?.preferredName ||
       woObj.vendor?.company?.companyName ||
@@ -1241,12 +1292,13 @@ exports.getWorkOrderReassignSummary = async (req, res) => {
 
     const workOrder = await WorkOrder.findById(id)
       .select(
-        "workOrderNumber workOrderType category building status description",
+        "workOrderNumber workOrderType category building unit status description",
       )
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
       })
+      .populate(UNIT_POPULATE)
       .lean();
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
@@ -1269,6 +1321,7 @@ exports.getWorkOrderReassignSummary = async (req, res) => {
         description: workOrder.description || "—",
         address: workOrder.building?.formData?.address || "—",
         status: workOrder.status,
+        unit: workOrder.unit || null,
       },
     });
   } catch (err) {
@@ -2753,11 +2806,12 @@ exports.getVendorChatWorkOrders = async (req, res) => {
     const workOrders = await WorkOrder.find({
       vendor: vendorId,
     })
-      .select("_id workOrderNumber status")
+      .select("_id workOrderNumber status unit")
       .populate({
         path: "building",
         select: "formData.address",
       })
+      .populate(UNIT_POPULATE)
       .sort({ createdAt: -1 });
 
     return sendSuccess(res, "Chat work orders fetched", {
@@ -2781,6 +2835,7 @@ exports.getVendorChatEntities = async (req, res) => {
           number: "$workOrderNumber",
           status: "$status",
           building: "$building",
+          unit: { $ifNull: ["$unit", null] },
           createdAt: "$createdAt",
         },
       },
@@ -2795,6 +2850,7 @@ exports.getVendorChatEntities = async (req, res) => {
                 number: "$serviceAgreementNumber",
                 status: "$status",
                 building: "$building",
+                unit: { $ifNull: ["$unit", null] },
                 createdAt: "$createdAt",
               },
             },
@@ -2805,10 +2861,10 @@ exports.getVendorChatEntities = async (req, res) => {
     ];
 
     const entities = await WorkOrder.aggregate(pipeline);
-    const populated = await WorkOrder.populate(entities, {
-      path: "building",
-      select: "formData.address",
-    });
+    const populated = await WorkOrder.populate(entities, [
+      { path: "building", select: "formData.address" },
+      UNIT_POPULATE,
+    ]);
 
     return sendSuccess(res, "Chat entities fetched", { entities: populated });
   } catch (err) {
@@ -3395,6 +3451,7 @@ exports.getInspectionRequests = async (req, res) => {
     }
 
     const inspectionRequests = await InspectionRequest.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -3433,6 +3490,7 @@ exports.getInspectionRequest = async (req, res) => {
     if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
 
     const inspectionRequest = await InspectionRequest.findById(id)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -3483,7 +3541,8 @@ exports.getInspectionRequestsByBuilding = async (req, res) => {
     }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     if (status && status !== "All") filter.status = status;
     if (inspectionType && inspectionType !== "All")
@@ -3500,6 +3559,7 @@ exports.getInspectionRequestsByBuilding = async (req, res) => {
 
     const [inspectionRequests, total] = await Promise.all([
       InspectionRequest.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -4112,6 +4172,7 @@ exports.getServiceAgreements = async (req, res) => {
 
     // Query with population
     const serviceAgreements = await ServiceAgreement.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -4172,10 +4233,11 @@ exports.getServiceAgreementById = async (req, res) => {
       return;
 
     const serviceAgreement = await ServiceAgreement.findById(id)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
-          "buildingAbbreviation formData.city formData.address formData.fullAddress portfolio status",
+          "buildingAbbreviation formData.city formData.address formData.fullAddress formData.buildingName portfolio status",
         populate: {
           path: "portfolio",
           select: "portfolioAbbreviation formData.name",
@@ -4276,7 +4338,8 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
     }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     if (status && status !== "All") filter.status = status;
     // Company (pool or a vendor of the company); vendor kept as fallback
@@ -4298,6 +4361,7 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
 
     const [serviceAgreements, total] = await Promise.all([
       ServiceAgreement.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -4344,11 +4408,12 @@ exports.getServiceAgreementReassignSummary = async (req, res) => {
     if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
     const sa = await ServiceAgreement.findById(id)
-      .select("serviceAgreementNumber category building status description")
+      .select("serviceAgreementNumber category building unit status description")
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
       })
+      .populate(UNIT_POPULATE)
       .lean();
 
     if (!sa) return sendError(res, "Service agreement not found", 404);
@@ -4361,6 +4426,7 @@ exports.getServiceAgreementReassignSummary = async (req, res) => {
         description: sa.description || "—",
         address: sa.building?.formData?.address || "—",
         status: sa.status,
+        unit: sa.unit || null,
       },
     });
   } catch (err) {
@@ -4733,6 +4799,7 @@ exports.getVendorServiceAgreements = async (req, res) => {
         "building",
         "formData.address formData.fullAddress formData.city buildingAbbreviation status",
       )
+      .populate(UNIT_POPULATE)
       .sort(sortQuery)
       .skip(skip)
       .limit(limit);

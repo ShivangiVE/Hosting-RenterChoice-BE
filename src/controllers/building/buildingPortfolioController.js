@@ -126,9 +126,10 @@ async function findAssignablePortfolioOrError(user, portfolioId) {
 
 // IR sent with an inspection/marketing form: must exist, be on this building
 // and be in the caller's IR scope
+// (unit-level IR → its unit's forms; building-level IR → unchanged)
 async function isRequestForBuilding(req, requestId, buildingId) {
-  const ir = await findInspectionInScope(req, requestId, "building");
-  return Boolean(ir) && String(ir.building) === String(buildingId);
+  const ir = await findInspectionInScope(req, requestId, "building unit");
+  return Boolean(ir) && String(ir.unit || ir.building) === String(buildingId);
 }
 
 const normalizeBoolean = (val) => {
@@ -861,13 +862,17 @@ exports.deleteBuilding = async (req, res) => {
       }
     }
 
-    // Unit only: block while any non-closed WO / SA / IR is assigned to it
+    // Unit only: block while any unfinished WO / SA / IR is assigned to it.
+    // Terminal statuses per model enum (an owner-cancelled WO is also "closed").
     if (building.parentBuilding) {
-      const openOnUnit = { unit: building._id, status: { $ne: "closed" } };
+      const activeOn = (terminal) => ({
+        unit: building._id,
+        status: { $nin: terminal },
+      });
       const [hasWO, hasSA, hasIR] = await Promise.all([
-        WorkOrder.exists(openOnUnit),
-        ServiceAgreement.exists(openOnUnit),
-        InspectionRequestModel.exists(openOnUnit),
+        WorkOrder.exists(activeOn(["closed"])),
+        ServiceAgreement.exists(activeOn(["closed"])),
+        InspectionRequestModel.exists(activeOn(["completed", "closed"])),
       ]);
       const blocking = [
         hasWO && "work orders",
@@ -1903,8 +1908,15 @@ exports.getBuildingStats = async (req, res) => {
 
     const buildingIds = [building._id, ...units.map((u) => u._id)];
 
+    // Unit → its unit-level WOs + legacy rows stored with building = unit;
+    // parent / single building → unchanged
     const openWorkOrders = await WorkOrder.countDocuments(
-      await buildOpenWorkOrderFilter(buildingIds),
+      building.parentBuilding
+        ? {
+            $or: [{ unit: building._id }, { building: building._id }],
+            ...(await buildOpenWorkOrderMatch()),
+          }
+        : await buildOpenWorkOrderFilter(buildingIds),
     );
 
     // Rent: multi-unit → total of the units' rents; otherwise its own rent
