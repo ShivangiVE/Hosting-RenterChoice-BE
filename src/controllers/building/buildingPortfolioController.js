@@ -5,6 +5,8 @@ const Portfolio = require("../../models/Portfolio");
 const User = require("../../models/User");
 const Contact = require("../../models/ContactCards/Contact");
 const WorkOrder = require("../../models/WorkOrder");
+const ServiceAgreement = require("../../models/ServiceAgreement");
+const InspectionRequestModel = require("../../models/InspectionRequest");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const AuditService = require("../../services/auditService");
 const { diffFormDoc } = require("../../services/audit/diffFields");
@@ -124,9 +126,10 @@ async function findAssignablePortfolioOrError(user, portfolioId) {
 
 // IR sent with an inspection/marketing form: must exist, be on this building
 // and be in the caller's IR scope
+// (unit-level IR → its unit's forms; building-level IR → unchanged)
 async function isRequestForBuilding(req, requestId, buildingId) {
-  const ir = await findInspectionInScope(req, requestId, "building");
-  return Boolean(ir) && String(ir.building) === String(buildingId);
+  const ir = await findInspectionInScope(req, requestId, "building unit");
+  return Boolean(ir) && String(ir.unit || ir.building) === String(buildingId);
 }
 
 const normalizeBoolean = (val) => {
@@ -855,6 +858,32 @@ exports.deleteBuilding = async (req, res) => {
           res,
           `Cannot delete this building — ${unitCount} unit(s) are still attached. Delete or reassign the units first.`,
           400,
+        );
+      }
+    }
+
+    // Unit only: block while any unfinished WO / SA / IR is assigned to it.
+    // Terminal statuses per model enum (an owner-cancelled WO is also "closed").
+    if (building.parentBuilding) {
+      const activeOn = (terminal) => ({
+        unit: building._id,
+        status: { $nin: terminal },
+      });
+      const [hasWO, hasSA, hasIR] = await Promise.all([
+        WorkOrder.exists(activeOn(["closed"])),
+        ServiceAgreement.exists(activeOn(["closed"])),
+        InspectionRequestModel.exists(activeOn(["completed", "closed"])),
+      ]);
+      const blocking = [
+        hasWO && "work orders",
+        hasSA && "service agreements",
+        hasIR && "inspection requests",
+      ].filter(Boolean);
+      if (blocking.length) {
+        return sendError(
+          res,
+          `This unit has open ${blocking.join(" / ")}`,
+          409,
         );
       }
     }
@@ -1879,8 +1908,15 @@ exports.getBuildingStats = async (req, res) => {
 
     const buildingIds = [building._id, ...units.map((u) => u._id)];
 
+    // Unit → its unit-level WOs + legacy rows stored with building = unit;
+    // parent / single building → unchanged
     const openWorkOrders = await WorkOrder.countDocuments(
-      await buildOpenWorkOrderFilter(buildingIds),
+      building.parentBuilding
+        ? {
+            $or: [{ unit: building._id }, { building: building._id }],
+            ...(await buildOpenWorkOrderMatch()),
+          }
+        : await buildOpenWorkOrderFilter(buildingIds),
     );
 
     // Rent: multi-unit → total of the units' rents; otherwise its own rent
