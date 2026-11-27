@@ -57,6 +57,23 @@ const signedGetUrl = (key) =>
   });
 
 /**
+ * S3 only: signed GET URL with response header overrides
+ * (Content-Type / Content-Disposition / Cache-Control). Used by fileAccess.
+ */
+const presignGetWithHeaders = (key, { contentType, disposition, cacheControl } = {}) =>
+  presign(
+    s3,
+    new S3.GetObjectCommand({
+      Bucket: BUCKET,
+      Key: key,
+      ...(contentType && { ResponseContentType: contentType }),
+      ...(disposition && { ResponseContentDisposition: disposition }),
+      ...(cacheControl && { ResponseCacheControl: cacheControl }),
+    }),
+    { expiresIn: SIGNED_TTL },
+  );
+
+/**
  * Upload file to S3 or keep locally
  * @param {object} file - Multer file object
  * @param {string} targetFolder - Folder path in S3 or local directory (e.g. 'uploads/advertising/images')
@@ -247,4 +264,8 @@ module.exports = {
   getFileStream,
   getFileViewUrl,
   s3UploadsRedirect,
+  // fileAccess (signed links)
+  isS3,
+  SIGNED_TTL,
+  presignGetWithHeaders,
 };

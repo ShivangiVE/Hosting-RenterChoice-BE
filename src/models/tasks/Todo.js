@@ -57,5 +57,6 @@ const todoSchema = new mongoose.Schema(
 );
 
 todoSchema.index({ assignedTo: 1, createdAt: -1 });
+todoSchema.index({ "attachments.fileUrl": 1 }); // file access: stored URL → record
 
 module.exports = mongoose.model("Todo", todoSchema);
