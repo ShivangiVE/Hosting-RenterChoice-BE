@@ -9,6 +9,7 @@ const {
 const { sendError, sendSuccess } = require("../../utils/response");
 const User = require("../../models/User");
 const { createOwnerUser } = require("../../utils/createOwnerUser");
+const { getContactCardScope } = require("../../utils/contactCardScope");
 
 const normalizeEmail = (e) =>
   String(e || "")
@@ -67,7 +68,7 @@ exports.createContact = async (req, res) => {
     if (existingContact) {
       return sendError(
         res,
-        `A ${existingContact.contactType} contact with this email already exists (${existingContact.preferredName}).`,
+        "A contact with this email already exists. Please contact your administrator.",
         409,
       );
     }
@@ -75,8 +76,8 @@ exports.createContact = async (req, res) => {
       return sendError(
         res,
         existingUser.role === "Owner"
-          ? `An owner with this email already exists (${existingUser.preferredName || emailNorm}). Search for them in Add Owner to attach them.`
-          : `This email is already used by an existing ${existingUser.role} account.`,
+          ? "An owner with this email already exists. Use Add Owner on the portfolio to attach them."
+          : "A user with this email already exists. Please contact your administrator.",
         409,
       );
     }
@@ -142,10 +143,13 @@ exports.getContactsList = async (req, res) => {
       !contactType || contactType === "All" || contactType === "Vendor";
     const wantsContacts = contactType !== "Vendor";
 
+    // Team scope — null means Admin (no restriction)
+    const scope = await getContactCardScope(req.user);
+
     /* =============================
        COMPANIES → Vendor cards
     ============================= */
-    const companyQuery = { ...statusFilter };
+    const companyQuery = { ...statusFilter, ...(scope?.companyFilter || {}) };
 
     if (search) {
       companyQuery.companyNameNormalized = {
@@ -168,6 +172,16 @@ exports.getContactsList = async (req, res) => {
 
     if (contactType && contactType !== "Vendor" && contactType !== "All") {
       contactsQuery.contactType = contactType;
+    }
+
+    // contactFilter is an $or too — combine with the search $or via $and
+    if (scope) {
+      if (contactsQuery.$or) {
+        contactsQuery.$and = [{ $or: contactsQuery.$or }, scope.contactFilter];
+        delete contactsQuery.$or;
+      } else {
+        Object.assign(contactsQuery, scope.contactFilter);
+      }
     }
 
     const [companies, contactDocs] = await Promise.all([
@@ -241,7 +255,16 @@ exports.getContactDetails = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const contact = await Contact.findById(id)
+    if (!mongoose.isValidObjectId(id)) {
+      return sendError(res, "Invalid contact id", 400);
+    }
+
+    const scope = await getContactCardScope(req.user);
+
+    const contact = await Contact.findOne({
+      _id: id,
+      ...(scope?.contactFilter || {}),
+    })
       .populate("lastUpdatedBy", "preferredName email")
       .lean();
 
@@ -329,18 +352,21 @@ exports.bulkDeleteContacts = async (req, res) => {
       }
     }
 
+    // Team scope — out-of-scope ids are skipped (null means Admin)
+    const scope = await getContactCardScope(req.user);
+
     // Soft delete (BEST PRACTICE)
     const [contactsResult, companiesResult] = await Promise.all([
       contactIds.length
         ? Contact.updateMany(
-            { _id: { $in: contactIds } },
+            { _id: { $in: contactIds }, ...(scope?.contactFilter || {}) },
             { $set: { isActive: false } },
           )
         : null,
 
       companyIds.length
         ? Company.updateMany(
-            { _id: { $in: companyIds } },
+            { _id: { $in: companyIds }, ...(scope?.companyFilter || {}) },
             { $set: { isActive: false, deactivatedAt: new Date() } },
           )
         : null,

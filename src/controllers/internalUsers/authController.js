@@ -7,9 +7,19 @@ const { INTERNAL_ROLES } = require("../../constants/roles");
 // Generate JWT
 const generateToken = require("../../utils/generateToken");
 const { sendPasswordChangedEmail } = require("../../services/emailService");
-
-// Used by changePassword (forgot/reset is the shared OTP flow in /api/auth)
-const MIN_PASSWORD_LENGTH = 8;
+const {
+  PASSWORD_RESET_REQUIRED,
+  PASSWORD_RESET_REQUIRED_MSG,
+} = require("../../utils/forceReset/sessionCheck");
+const {
+  checkCurrentPassword,
+} = require("../../utils/forceReset/checkCurrentPassword");
+const {
+  STRONG_PASSWORD,
+  STRONG_PASSWORD_MESSAGE,
+} = require("../../constants/password");
+const AuditService = require("../../services/auditService");
+const { markPasswordChanged } = require("../../utils/markPasswordChanged");
 
 // Login
 exports.loginInternal = async (req, res, next) => {
@@ -27,6 +37,13 @@ exports.loginInternal = async (req, res, next) => {
         "Your account has been deactivated. Please contact your administrator.",
         403,
       );
+    }
+
+    // Admin force reset: the old password no longer works, so say why
+    if (user.mustResetPassword) {
+      return sendError(res, PASSWORD_RESET_REQUIRED_MSG, 403, {
+        code: PASSWORD_RESET_REQUIRED,
+      });
     }
 
     const isMatch = await user.matchPassword(password);
@@ -98,47 +115,98 @@ exports.impersonateVendor = async (req, res) => {
   }
 };
 
-// Change Password (logged-in)
+// Change Password (logged-in, internal portal)
 exports.changePassword = async (req, res, next) => {
   try {
-    const { currentPassword, newPassword } = req.body;
-
-    if (
-      !currentPassword ||
-      String(newPassword || "").length < MIN_PASSWORD_LENGTH
-    ) {
+    // a. Login As session → not allowed. protect already verified the token.
+    const authHeader = req.headers.authorization || "";
+    const bearer = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : "";
+    const decoded = jwt.decode(bearer) || {};
+    if (decoded.impersonatedBy) {
       return sendError(
         res,
-        `Current password and a new password of at least ${MIN_PASSWORD_LENGTH} characters are required`,
-        400,
+        "Password can't be changed while signed in as another user.",
+        403,
+        { code: "IMPERSONATION_NOT_ALLOWED" },
       );
     }
 
-    const user = await User.findById(req.user.id).select("+password");
+    // b. Validate input
+    const currentPassword = String(req.body?.currentPassword || "");
+    const newPassword = String(req.body?.newPassword || "");
+    const confirmPassword = String(req.body?.confirmPassword || "");
+
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      return sendError(
+        res,
+        "Current password, new password and confirm password are required",
+        400,
+      );
+    }
+    if (newPassword !== confirmPassword) {
+      return sendError(res, "Passwords do not match", 400);
+    }
+    if (!STRONG_PASSWORD.test(newPassword)) {
+      return sendError(res, STRONG_PASSWORD_MESSAGE, 400);
+    }
+
+    // c. Current password (403 INVALID_CURRENT_PASSWORD, never 401)
+    const passwordError = await checkCurrentPassword(
+      req,
+      res,
+      currentPassword,
+    );
+    if (passwordError) return passwordError;
+
+    const user = await User.findById(req.user._id);
     if (!user) {
       return sendError(res, "User not found", 404);
     }
 
-    const isMatch = await user.matchPassword(currentPassword);
-    if (!isMatch) {
-      return sendError(res, "Current password is incorrect", 400);
+    // d. New must differ from current
+    if (await user.matchPassword(newPassword)) {
+      return sendError(
+        res,
+        "New password must be different from your current password.",
+        400,
+      );
     }
 
+    // e. Save (hashed by the pre-save hook) and end every other web session
     user.password = newPassword;
+    markPasswordChanged(user);
 
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    const savedUser = await user.save();
 
-    await user.save();
+    // g. Audit (fire-and-forget, no password values)
+    AuditService.logActivity({
+      action: "password_changed",
+      entityType: "user",
+      entityId: savedUser._id,
+      performedBy: savedUser._id,
+      actionDetails: "Password changed",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    }).catch(() => {});
 
     sendPasswordChangedEmail({
-      to: user.email,
-      name: user.preferredName,
+      to: savedUser.email,
+      name: savedUser.preferredName,
     }).catch((e) =>
       console.error("Password changed notice failed:", e.message),
     );
 
-    return sendSuccess(res, "Password updated successfully");
+    // f. Fresh token on the new session version, so this browser stays signed in
+    const token = generateToken({
+      user: savedUser,
+      platform: decoded.platform === "mobile" ? "mobile" : "web",
+      portal: "internal",
+    });
+
+    // h.
+    return sendSuccess(res, "Password updated successfully", { token });
   } catch (err) {
     next(err);
   }

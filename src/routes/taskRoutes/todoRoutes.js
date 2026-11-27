@@ -28,7 +28,7 @@ router.post(
 );
 
 // Get Todos
-router.get("/", protect, getTodos);
+router.get("/", protect, authorize(...ALLOWED_ROLES), getTodos);
 
 // GET Todos by Tags (Portfolio/Building)
 router.get("/by-tags", protect, authorize(...ALLOWED_ROLES), getTodosByTags);

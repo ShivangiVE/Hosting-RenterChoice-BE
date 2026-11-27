@@ -135,5 +135,7 @@ companySchema.pre("findOneAndUpdate", syncDeactivatedAt);
 
 // Serves the Active/Inactive filter plus the companyName sort in listCompanies
 companySchema.index({ isActive: 1, companyName: 1 });
+// Team scope for the Contacts module (contactCardScope)
+companySchema.index({ createdBy: 1 });
 
 module.exports = mongoose.model("Company", companySchema);

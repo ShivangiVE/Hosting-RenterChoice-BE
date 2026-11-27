@@ -28,6 +28,7 @@ const internalUsers = require("./src/routes/internalUsers/internalUserRoutes");
 const noteRoutes = require("./src/routes/notes&Documents/noteRoutes");
 const documentRoutes = require("./src/routes/notes&Documents/DocumentRoutes");
 const auditRoutes = require("./src/routes/auditRoutes/auditRoutes");
+const auditFeedRoutes = require("./src/routes/auditRoutes/auditFeedRoutes");
 const advertisingRoutes = require("./src/routes/advertising/advertisingRoutes");
 const exportRoutes = require("./src/routes/exportRoutes/exportRoutes");
 const notificationRoutes = require("./src/routes/notificationRoutes/notificationRoutes");
@@ -42,6 +43,7 @@ const paymentInfoRequestRoutes = require("./src/routes/contactCards/paymentInfoR
 const vendorTypeRoutes = require("./src/routes/contactCards/vendorTypeRoutes");
 const searchRoutes = require("./src/routes/searchRoutes/searchRoutes");
 const emailTemplateRoutes = require("./src/routes/Settings/emailTemplateRoutes");
+const scopedForceResetRoutes = require("./src/routes/security/forceResetRoutes");
 const allowedOrigins = require("./src/config/corsOrigins");
 
 // const app = express();
@@ -62,6 +64,9 @@ app.use(express.json());
 
 // Production
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+// S3 mode: anything not on local disk → 302 to a short-lived signed S3 URL
+const { s3UploadsRedirect } = require("./src/utils/storageService");
+if (s3UploadsRedirect) app.use("/uploads", s3UploadsRedirect);
 
 app.get("/", (req, res) => {
   res.send("API is working");
@@ -98,6 +103,7 @@ app.use("/api/note-categories", noteCategoryRoutes);
 app.use("/api/notes", noteRoutes);
 app.use("/api/documents", documentRoutes);
 app.use("/api/audit", auditRoutes);
+app.use("/api/audits", auditFeedRoutes);
 app.use("/api/advertising", advertisingRoutes);
 app.use("/api/download", exportRoutes);
 app.use("/api/notifications", notificationRoutes);
@@ -112,6 +118,7 @@ app.use("/api/payment-info-requests", paymentInfoRequestRoutes);
 app.use("/api/vendor-types", vendorTypeRoutes);
 app.use("/api/search", searchRoutes);
 app.use("/api/email-templates", emailTemplateRoutes);
+app.use("/api/security/force-reset", scopedForceResetRoutes);
 
 app.use(errorHandler);
 

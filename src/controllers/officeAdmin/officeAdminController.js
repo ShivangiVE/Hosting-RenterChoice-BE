@@ -8,6 +8,13 @@ const {
   toCreatedUser,
 } = require("../../utils/createUserAccount");
 const { LPM_MANAGER_ROLES, resolveLpmFlag, setLpmStatus } = require("../../utils/lpm");
+const {
+  INVITE_SELECT,
+  trySendUserInvite,
+  resendUserInvite,
+  createdWithInviteMessage,
+  withInvitePending,
+} = require("../../utils/userInvite");
 
 const INTERNAL_ROLES = TEAM_ROLES;
 
@@ -63,20 +70,26 @@ exports.createInternalUser = async (req, res) => {
     const lpm = resolveLpmFlag(req.body.isLPM, role);
     if (lpm.error) return sendError(res, lpm.error, 400);
 
-    const { user, error, status } = await createUserAccount(req.body, {
-      role,
-      createdBy: req.user._id,
-    });
-    if (error) return sendError(res, error, status);
+    // Invite flow: body.password is ignored; the user sets their own
+    const { user, inviteToken, error, status, code } = await createUserAccount(
+      req.body,
+      { role, createdBy: req.user._id, invite: true },
+    );
+    if (error) return sendError(res, error, status, code && { code });
 
     if (lpm.value === true) {
       await setLpmStatus({ user, isLPM: true, performer: req.user, req });
     }
 
+    const inviteEmailSent = await trySendUserInvite({
+      user,
+      token: inviteToken,
+    });
+
     return sendSuccess(
       res,
-      "Internal user created successfully",
-      { ...toCreatedUser(user), isLPM: lpm.value === true },
+      createdWithInviteMessage("Internal user", user.email, inviteEmailSent),
+      { ...toCreatedUser(user), isLPM: lpm.value === true, inviteEmailSent },
       201,
     );
   } catch (err) {
@@ -146,9 +159,14 @@ exports.getInternalUsers = async (req, res) => {
 
     // ── Legacy (no `page`): unchanged response for existing screens ──
     if (req.query.page === undefined) {
-      const users = await User.find(filter)
-        .select("-password")
+      const docs = await User.find(filter)
+        .select("-password +inviteTokenHash")
         .populate("createdBy", "preferredName email role");
+
+      // Same rows as before (inviteAcceptedAt was already returned) + invitePending
+      const users = docs.map((doc) =>
+        withInvitePending(doc.toJSON(), { keepAcceptedAt: true }),
+      );
 
       return sendSuccess(res, "Internal users retrieved successfully", {
         users,
@@ -162,9 +180,9 @@ exports.getInternalUsers = async (req, res) => {
       ? requestedLimit
       : DEFAULT_LIMIT;
 
-    const [users, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       User.find(filter)
-        .select(TEAM_MEMBER_FIELDS)
+        .select(`${TEAM_MEMBER_FIELDS} inviteAcceptedAt +inviteTokenHash`)
         .sort({ createdAt: -1, _id: -1 }) // stable order across pages
         .skip((page - 1) * limit)
         .limit(limit)
@@ -173,7 +191,7 @@ exports.getInternalUsers = async (req, res) => {
     ]);
 
     return sendSuccess(res, "Internal users retrieved successfully", {
-      users,
+      users: rows.map((row) => withInvitePending(row)),
       pagination: {
         current: page,
         pages: Math.max(Math.ceil(total / limit), 1),
@@ -228,6 +246,25 @@ const findScopedMember = async (
     role: { $in: INTERNAL_ROLES },
     ...scope,
   }).select(fields);
+};
+
+// POST /api/officeAdmin/internal-users/:id/resend-invite
+exports.resendInternalUserInvite = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return sendError(res, "Invalid user id", 400);
+    }
+    const member = await findScopedMember(req.user, req.params.id, INVITE_SELECT);
+    if (!member) return sendError(res, "Team member not found", 404);
+
+    const result = await resendUserInvite(member);
+    return result.ok
+      ? sendSuccess(res, result.message)
+      : sendError(res, result.message, result.status);
+  } catch (err) {
+    console.error("resendInternalUserInvite error:", err?.message || err);
+    return sendError(res, "Failed to resend invitation", 500);
+  }
 };
 
 // GET /api/officeAdmin/internal-users/:id

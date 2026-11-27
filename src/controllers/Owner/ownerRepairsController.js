@@ -7,6 +7,7 @@ const User = require("../../models/User");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const { sendSuccess, sendError } = require("../../utils/response");
 const { getOwnerDocumentScope } = require("../../utils/ownerDocumentScope");
+const { findWorkOrderInScope } = require("../../utils/repairScope");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const { createWithSequence, PENDING_NUMBER } = require("../../utils/sequence");
 const {
@@ -16,6 +17,7 @@ const {
 const {
   notifyOwnerRequestReviewers,
 } = require("../../services/ownerRequestNotifier");
+const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
 
 const STATUS_VALUES = ["open", "closed"];
 const TYPE_VALUES = ["workOrder", "serviceAgreement"];
@@ -36,6 +38,7 @@ const COMMON_FIELDS = {
   description: 1,
   closingComments: 1,
   building: 1,
+  unit: 1,
   vendor: 1,
   assignedCompany: 1,
   category: 1,
@@ -45,6 +48,7 @@ const COMMON_FIELDS = {
 // Same populate for the list and the details popup
 const OWNER_POPULATE = [
   { path: "building", select: "formData.address unitNumber" },
+  { path: "unit", select: "formData.address unitNumber" },
   { path: "dynamicStatus", select: "name" },
   {
     path: "vendor",
@@ -55,11 +59,11 @@ const OWNER_POPULATE = [
 ];
 
 const WO_DETAIL_FIELDS =
-  "workOrderNumber category building description status dynamicStatus vendor " +
+  "workOrderNumber category building unit description status dynamicStatus vendor " +
   "assignedCompany dueDate completeDate closingComments createdAt createdBy " +
   "source reviewStatus assignmentType cancelledAt fileUrl";
 const SA_DETAIL_FIELDS =
-  "serviceAgreementNumber category building description status vendor " +
+  "serviceAgreementNumber category building unit description status vendor " +
   "assignedCompany startDate endDate recurringSchedule closedAt closingComments createdAt";
 
 const addressLabel = (b) =>
@@ -69,6 +73,18 @@ const addressLabel = (b) =>
   ]
     .filter(Boolean)
     .join(" - ");
+
+// Row address: the unit when set (its own address, else the parent's),
+// otherwise exactly today's building label
+const rowAddressLabel = (r) =>
+  r.unit
+    ? addressLabel({
+        ...r.unit,
+        formData: {
+          address: r.unit.formData?.address || r.building?.formData?.address,
+        },
+      })
+    : addressLabel(r.building);
 
 const vendorLabel = (r) =>
   r.vendor?.company?.companyName ||
@@ -247,7 +263,18 @@ exports.getOwnerRepairs = async (req, res) => {
       );
     }
 
-    const match = { building: { $in: scoped.map((b) => b._id) } };
+    const scopedIds = scoped.map((b) => b._id);
+    // Address filter also matches unit-level rows (building = parent, unit = id);
+    // no address filter → unchanged
+    const match =
+      buildingId && buildingId !== "All"
+        ? {
+            $or: [
+              { building: { $in: scopedIds } },
+              { unit: { $in: scopedIds } },
+            ],
+          }
+        : { building: { $in: scopedIds } };
     if (status) match.status = status; // no status = All
 
     const woBranch =
@@ -340,9 +367,14 @@ exports.getOwnerRepairs = async (req, res) => {
       category:
         catName.get(String(r.category)) ||
         (mongoose.isValidObjectId(r.category) ? "" : r.category || ""),
-      buildingId: r.building?._id || null,
-      address: r.building ? addressLabel(r.building) : "",
-      portfolioId: portfolioOf.get(String(r.building?._id)) || null,
+      // Unit-level rows report the unit (what the owner picked), exactly as
+      // the old shape did when the unit id was stored in `building`
+      buildingId: r.unit?._id || r.building?._id || null,
+      address: r.building ? rowAddressLabel(r) : "",
+      portfolioId:
+        portfolioOf.get(String(r.unit?._id)) ||
+        portfolioOf.get(String(r.building?._id)) ||
+        null,
       assignedVendor: vendorLabel(r),
       isMine: String(r.createdBy) === ownerId,
       ...ownerActions(r, ownerId),
@@ -407,8 +439,9 @@ exports.getOwnerRepairDetails = async (req, res) => {
         categoryId: mongoose.isValidObjectId(doc.category)
           ? String(doc.category)
           : null,
-        buildingId: doc.building?._id || null,
-        address: doc.building ? addressLabel(doc.building) : "—",
+        // Unit-level → the unit (keeps the edit form's address preselected)
+        buildingId: doc.unit?._id || doc.building?._id || null,
+        address: doc.building ? rowAddressLabel(doc) : "—",
         assignedVendor: vendorLabel(doc) || "Not assigned yet",
         description: doc.description || "",
         status: doc.status,
@@ -474,7 +507,9 @@ exports.createOwnerWorkOrder = async (req, res) => {
     }
 
     // Owners can only raise requests for their own properties
-    const { buildingIds } = await getOwnerDocumentScope(req.user._id);
+    const { buildingIds, buildings } = await getOwnerDocumentScope(
+      req.user._id,
+    );
     if (!buildingIds.some((id) => String(id) === building)) {
       discardUpload(req);
       return sendError(
@@ -482,6 +517,23 @@ exports.createOwnerWorkOrder = async (req, res) => {
         "You can only create requests for your own properties",
         403,
       );
+    }
+
+    // Flag ON: a unit pick is stored as building = its parent, unit = the
+    // unit (same shape as internal unit-level work orders). Flag OFF, or a
+    // building pick → stored exactly as before.
+    // Only when the parent is also in this owner's scope, so the request can
+    // never drop out of their own list (unit portfolios are not re-synced
+    // when a building moves portfolio).
+    let location = { building, unit: null };
+    if (UNIT_LEVEL_ASSIGNMENT) {
+      const picked = buildings.find((b) => String(b._id) === building);
+      const parentId = picked?.parentBuilding
+        ? String(picked.parentBuilding)
+        : null;
+      if (parentId && buildingIds.some((id) => String(id) === parentId)) {
+        location = { building: parentId, unit: building };
+      }
     }
 
     const defaultStatus = await WODynamicStatus.findOne({ isDefault: true })
@@ -499,7 +551,8 @@ exports.createOwnerWorkOrder = async (req, res) => {
         workOrderNumber: PENDING_NUMBER,
         workOrderType: "serviceRequest",
         category: input.category,
-        building,
+        building: location.building,
+        unit: location.unit,
         description: input.description,
         assignmentType: "unassigned", // no vendor is notified
         vendor: null,
@@ -747,6 +800,10 @@ exports.reviewOwnerRequest = async (req, res) => {
     if (action === "reject" && !notes) {
       return sendError(res, "Please give a reason so the owner knows why", 400);
     }
+
+    // Team scope: only owner requests on the reviewer's team buildings
+    if (!(await findWorkOrderInScope(req, id, "_id")))
+      return sendError(res, "Work order not found", 404);
 
     const now = new Date();
     const update =

@@ -94,4 +94,6 @@ const buildingSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+buildingSchema.index({ createdBy: 1 });
+
 module.exports = mongoose.model("Building", buildingSchema);

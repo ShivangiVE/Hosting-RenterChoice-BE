@@ -44,6 +44,18 @@ const {
 } = require("../../utils/generateAccountNumber");
 const resolveCompanyVendorIds = require("../../utils/resolveCompanyVendorIds");
 const buildCompanyScopeFilter = require("../../utils/buildCompanyScopeFilter");
+const { findAssignableCompany } = require("../../utils/contactCardScope");
+const {
+  isBuildingInScope,
+  getWorkOrderScope,
+  getServiceAgreementScope,
+  getInspectionScope,
+  withScope,
+  findWorkOrderInScope,
+  findServiceAgreementInScope,
+  findInspectionInScope,
+  ensureRepairEntityAccess,
+} = require("../../utils/repairScope");
 const {
   buildVendorWorkOrderMatch,
   buildVendorServiceAgreementMatch,
@@ -61,6 +73,105 @@ const {
   scheduleInvoiceVendorReminder,
   scheduleKeyReturnReminder,
 } = require("../../services/workOrderReminderService");
+const AuditService = require("../../services/auditService");
+const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
+const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
+const {
+  resolveAssignableBuilding,
+  resolveUnitAssignment,
+  buildBuildingOrUnitMatch,
+} = require("../../utils/buildingScope");
+
+// Unit display data (additive `unit` field; null for building-level records)
+const UNIT_SELECT = "unitNumber buildingAbbreviation formData.address";
+const UNIT_POPULATE = { path: "unit", select: UNIT_SELECT };
+// Vendor views also need the unit's key / lock code (see applyUnitKeyAccess)
+const VENDOR_UNIT_POPULATE = {
+  path: "unit",
+  select: `${UNIT_SELECT} formData.keyNumber formData.lockCode`,
+};
+
+const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+
+/**
+ * Vendor key / lock for a unit-level WO: the unit's keyNumber / lockCode
+ * replace the parent's in `building.formData`, each falling back to the
+ * parent's value when the unit's is empty. Building-level WOs (no populated
+ * unit) are returned untouched. Takes a plain object; copies `building`
+ * instead of mutating it (populate may share one object between rows).
+ */
+const applyUnitKeyAccess = (wo) => {
+  const unitForm = wo?.unit?.formData;
+  const buildingForm = wo?.building?.formData;
+  if (!unitForm || !buildingForm) return wo;
+
+  const overrides = {};
+  ["keyNumber", "lockCode"].forEach((key) => {
+    if (hasValue(unitForm[key])) overrides[key] = unitForm[key];
+  });
+  if (!Object.keys(overrides).length) return wo;
+
+  return {
+    ...wo,
+    building: {
+      ...wo.building,
+      formData: { ...buildingForm, ...overrides },
+    },
+  };
+};
+
+/**
+ * Company assignment guard: the company must be a valid id, active and in the
+ * caller's team scope (Admin unscoped). Sends 400/404 and returns false otherwise.
+ */
+const ensureAssignableCompany = async (req, res, companyId) => {
+  if (!mongoose.isValidObjectId(companyId)) {
+    sendError(res, "Invalid company id", 400);
+    return false;
+  }
+  const company = await findAssignableCompany(req.user, companyId);
+  if (!company) {
+    sendError(res, "Company not found", 404);
+    return false;
+  }
+  return true;
+};
+
+/** Direct-vendor guard: must be an active User with role "Vendor". */
+const isValidVendorUser = async (vendorId) => {
+  if (!mongoose.isValidObjectId(vendorId)) return false;
+  const exists = await User.exists({
+    _id: vendorId,
+    role: "Vendor",
+    isActive: true,
+  });
+  return Boolean(exists);
+};
+
+/**
+ * Record-level team scope guard (internal users; Admin unscoped).
+ * Invalid id → 400, missing or out of scope → 404. Sends the error and
+ * returns false; run it before any side effect. `legacyShape` keeps the
+ * { success, message } body used by the close handlers.
+ */
+const ensureInScope = async (req, res, [finder, entity], id, legacyShape) => {
+  const fail = (message, code) =>
+    legacyShape
+      ? res.status(code).json({ success: false, message })
+      : sendError(res, message, code);
+  if (!mongoose.isValidObjectId(id)) {
+    fail(`Invalid ${entity.toLowerCase()} id`, 400);
+    return false;
+  }
+  if (!(await finder(req, id, "_id"))) {
+    fail(`${entity} not found`, 404);
+    return false;
+  }
+  return true;
+};
+const WO_GUARD = [findWorkOrderInScope, "Work order"];
+const SA_GUARD = [findServiceAgreementInScope, "Service agreement"];
+const IR_GUARD = [findInspectionInScope, "Inspection request"];
 
 /** First Mongoose validation message, for a clean 400 response. */
 const firstValidationMessage = (err) =>
@@ -85,6 +196,77 @@ const toNullableEnum = (value) =>
         value === "undefined"
       ? null
       : value;
+
+/**
+ * Create path — building + optional unit for a WO / SA / IR.
+ * Flag OFF: no checks at all (today's behaviour), unit is never stored.
+ * Flag ON:  building (when sent) must be valid / exist / be in scope; a
+ *           non-empty unit is validated with resolveUnitAssignment.
+ * Returns { ok: true, unit } or { ok: false, status, message }. No side effects.
+ */
+const resolveCreateLocation = async (req, building, rawUnit) => {
+  if (!UNIT_LEVEL_ASSIGNMENT) return { ok: true, unit: null };
+
+  // Missing building is left to the schema's own "required" message
+  if (building) {
+    const buildingCheck = await resolveAssignableBuilding(req, building);
+    if (!buildingCheck.ok) return buildingCheck;
+  }
+
+  const unit = toNullableEnum(rawUnit);
+  if (unit == null) return { ok: true, unit: null };
+  if (!building) {
+    return { ok: false, status: 400, message: "Please select a building" };
+  }
+
+  const unitCheck = await resolveUnitAssignment(req, building, unit);
+  return unitCheck.ok ? { ok: true, unit: unitCheck.unitId } : unitCheck;
+};
+
+/**
+ * Update path — normalises `building` / `unit` in `updateData` (mutated)
+ * against the current record. Run before any side effect.
+ * Flag OFF: `unit` is stripped; `building` handled exactly as today.
+ * Flag ON:
+ *   building changed     → validated; unit cleared unless a valid unit for
+ *                          the new building is sent
+ *   unit "" / "null"     → cleared
+ *   unit sent            → validated against the (new or current) building
+ * Returns { ok: true } or { ok: false, status, message }.
+ */
+const applyLocationUpdate = async (req, updateData, current) => {
+  if (!UNIT_LEVEL_ASSIGNMENT) {
+    delete updateData.unit;
+    return { ok: true };
+  }
+
+  const has = (key) => Object.prototype.hasOwnProperty.call(updateData, key);
+  const currentBuilding = current.building ? String(current.building) : "";
+  const nextBuilding = has("building")
+    ? String(updateData.building ?? "")
+    : currentBuilding;
+  const buildingChanged = has("building") && nextBuilding !== currentBuilding;
+
+  if (buildingChanged) {
+    const buildingCheck = await resolveAssignableBuilding(req, nextBuilding);
+    if (!buildingCheck.ok) return buildingCheck;
+  }
+
+  if (has("unit")) {
+    const unit = toNullableEnum(updateData.unit);
+    if (unit == null) {
+      updateData.unit = null;
+    } else {
+      const unitCheck = await resolveUnitAssignment(req, nextBuilding, unit);
+      if (!unitCheck.ok) return unitCheck;
+      updateData.unit = unitCheck.unitId;
+    }
+  } else if (buildingChanged) {
+    updateData.unit = null;
+  }
+
+  return { ok: true };
+};
 
 // Peek next sequence number without incrementing
 exports.getNextCounterValue = async (req, res) => {
@@ -141,10 +323,6 @@ exports.createWorkOrder = async (req, res) => {
     }
     if (dueDate) validateFutureOrTodayDate(dueDate, "Due date");
 
-    const fileUrl = req.file
-      ? `/uploads/Repair/workOrders/${req.file.filename}`
-      : null;
-
     const normalizeStatus = (status) => {
       if (!status) return "open";
       const s = status.toLowerCase();
@@ -157,9 +335,14 @@ exports.createWorkOrder = async (req, res) => {
     let resolvedVendor = null;
 
     if (vendor) {
+      if (!(await isValidVendorUser(vendor))) {
+        return sendError(res, "Invalid vendor", 400);
+      }
       assignmentType = "direct";
       resolvedVendor = vendor;
     } else if (company) {
+      if (!(await ensureAssignableCompany(req, res, company))) return;
+
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
@@ -177,6 +360,10 @@ exports.createWorkOrder = async (req, res) => {
       }));
     }
 
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     // Number is taken only after everything above passed and the WO is valid
     const workOrder = await createWithSequence(
       WorkOrder,
@@ -185,6 +372,7 @@ exports.createWorkOrder = async (req, res) => {
         workOrderType,
         category,
         building,
+        unit: location.unit,
         description,
         assignmentType,
         assignedCompany: assignmentType === "company" ? company : undefined,
@@ -192,18 +380,25 @@ exports.createWorkOrder = async (req, res) => {
         vendorResponses,
         keyIssued: keyIssued || false,
         dueDate,
-        fileUrl,
+        fileUrl: null,
         status: normalizeStatus(req.body.status),
         dynamicStatus: defaultStatus._id,
         createdBy: req.user._id,
       },
       {
         sequenceName: "workOrder",
+        // Upload only once the work order is valid (no orphan files)
+        afterValidate: async (doc) => {
+          if (req.file) {
+            doc.fileUrl = await uploadFile(req.file, "uploads/Repair/workOrders");
+          }
+        },
         assignNumber: (doc, seq) => {
           doc.workOrderNumber = `WO #${seq.toString().padStart(4, "0")}`;
         },
       },
     );
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "created", actionDetails: `Work order ${workOrder.workOrderNumber} created (${workOrder.category}${assignmentType === "unassigned" ? ", unassigned" : ""})`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(res, "Work order created successfully", { workOrder }, 201);
 
@@ -398,14 +593,14 @@ exports.getWorkOrders = async (req, res) => {
         { building: { $in: buildingIds } },
       ];
 
-      // Merge with existing $or if needed
-      filter.$or = filter.$or
-        ? filter.$or.concat(searchConditions)
-        : searchConditions;
+      // Search must narrow, never widen, the team scope: AND it with the
+      // team $or instead of appending to it
+      filter.$and = (filter.$and || []).concat({ $or: searchConditions });
     }
 
     // Fetch work orders with pagination
     const workOrders = await WorkOrder.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -491,10 +686,16 @@ exports.getVendorWorkOrders = async (req, res) => {
           name: "Completed",
         });
 
-        filter.$or = [
-          { status: "closed" },
-          completedStatus ? { dynamicStatus: completedStatus._id } : null,
-        ].filter(Boolean);
+        // Keep the vendor's own $or (vendor = self / invited) and AND the
+        // closed-or-completed condition with it — never replace it
+        filter.$and = [
+          {
+            $or: [
+              { status: "closed" },
+              completedStatus ? { dynamicStatus: completedStatus._id } : null,
+            ].filter(Boolean),
+          },
+        ];
       } else if (tab === "Declined") {
         const declinedStatus = await WODynamicStatus.findOne({
           name: "Declined",
@@ -665,6 +866,7 @@ exports.getVendorWorkOrders = async (req, res) => {
         "building",
         "formData.address formData.fullAddress formData.city formData.keyNumber formData.lockCode buildingAbbreviation status",
       )
+      .populate(VENDOR_UNIT_POPULATE)
       .populate("category", "name")
       .populate("dynamicStatus", "name")
       .sort(sortQuery)
@@ -696,7 +898,7 @@ exports.getVendorWorkOrders = async (req, res) => {
         wo.status === "open" && !["Completed", "Declined"].includes(dyn);
 
       return {
-        ...wo.toObject(),
+        ...applyUnitKeyAccess(wo.toObject()),
         canEditStatus: canEdit,
       };
     });
@@ -810,10 +1012,14 @@ exports.getVendorEntities = async (req, res) => {
       {
         path: "building",
         select:
-          "formData.address formData.fullAddress formData.city formData.keyNumber formData.lockCode buildingAbbreviation status",
+          "formData.address formData.fullAddress formData.city formData.buildingName formData.keyNumber formData.lockCode buildingAbbreviation status",
       },
+      VENDOR_UNIT_POPULATE,
       { path: "dynamicStatus", select: "name" },
     ]);
+    // WO category is stored as a Category id string — resolve to its name (SA rows already store the name)
+    const woCategoryIds = [...new Set(populated.filter((e) => e.entityType === "WorkOrder" && mongoose.Types.ObjectId.isValid(e.category)).map((e) => String(e.category)))];
+    const categoryNameById = new Map(woCategoryIds.length ? (await Category.find({ _id: { $in: woCategoryIds } }).select("name").lean()).map((c) => [String(c._id), c.name]) : []);
 
     if (req.query.vendorResponse === "pending") {
       await Promise.all([
@@ -851,7 +1057,7 @@ exports.getVendorEntities = async (req, res) => {
       const dyn = entity.dynamicStatus?.name || "";
       const canEditStatus =
         entity.status === "open" && !["Completed", "Declined"].includes(dyn);
-      return { ...entity, canEditStatus };
+      return { ...applyUnitKeyAccess(entity), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
     });
 
     return sendSuccess(res, "Vendor entities fetched", {
@@ -876,6 +1082,7 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
       page = 1,
       limit = 10,
       status,
+      company,
       vendor,
       category,
       workOrderType,
@@ -886,9 +1093,21 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
     }
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
+
+    const hasCompanyFilter = company && company !== "All";
+    if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
+      return sendError(res, "Invalid company id", 400);
+    }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     // Status (primary: open/closed)
     if (status && status !== "All") {
@@ -910,8 +1129,13 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
       if (statusObj) filter.dynamicStatus = statusObj._id;
     }
 
-    // Vendor
-    if (vendor && vendor !== "All") filter.vendor = vendor;
+    // Company (pool or a vendor of the company); vendor kept as fallback
+    if (hasCompanyFilter) {
+      const companyScope = await buildCompanyScopeFilter(company);
+      filter.$and = (filter.$and || []).concat(companyScope);
+    } else if (vendor && vendor !== "All") {
+      filter.vendor = vendor;
+    }
 
     // Category
     if (category && category !== "All") filter.category = category;
@@ -932,6 +1156,7 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     // Fetch work orders
     const [workOrders, total] = await Promise.all([
       WorkOrder.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -971,16 +1196,27 @@ exports.getWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Internal users: team scope (vendors keep their own check below)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id))
+    )
+      return;
+
     const workOrder = await WorkOrder.findById(id)
       .populate({
         path: "building",
         select:
-          "buildingAbbreviation formData.address formData.keyNumber formData.lockCode portfolio status",
+          "buildingAbbreviation formData.address formData.city formData.buildingName formData.keyNumber formData.lockCode portfolio status",
         populate: {
           path: "portfolio",
           select: "portfolioAbbreviation formData.name",
         },
       })
+      // Vendors also get the unit's key / lock (applyUnitKeyAccess below)
+      .populate(
+        req.user.role === "Vendor" ? VENDOR_UNIT_POPULATE : UNIT_POPULATE,
+      )
       .populate({
         path: "vendor",
         select: "technicianName email company",
@@ -993,6 +1229,24 @@ exports.getWorkOrder = async (req, res) => {
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
 
+    // Vendors: only work orders offered/assigned to them (same rule as
+    // getServiceAgreementById: direct vendor or invited), or pooled to their
+    // company. Anything else looks like it doesn't exist.
+    if (req.user.role === "Vendor") {
+      const vendorId = req.user._id.toString();
+      const isDirectVendor = workOrder.vendor?._id?.toString() === vendorId;
+      const isInvitedVendor = workOrder.vendorResponses?.some(
+        (r) => r.user?.toString() === vendorId,
+      );
+      const isCompanyVendor =
+        Boolean(req.user.company) &&
+        workOrder.assignedCompany?._id?.toString() ===
+          req.user.company.toString();
+      if (!isDirectVendor && !isInvitedVendor && !isCompanyVendor) {
+        return sendError(res, "Work order not found", 404);
+      }
+    }
+
     let categoryName = null;
     if (workOrder.category) {
       if (mongoose.Types.ObjectId.isValid(workOrder.category)) {
@@ -1002,7 +1256,10 @@ exports.getWorkOrder = async (req, res) => {
         categoryName = workOrder.category;
       }
     }
-    const woObj = workOrder.toObject();
+    const woObj =
+      req.user.role === "Vendor"
+        ? applyUnitKeyAccess(workOrder.toObject())
+        : workOrder.toObject();
     const assignedToDisplay =
       woObj.assignedTo?.preferredName ||
       woObj.vendor?.company?.companyName ||
@@ -1031,14 +1288,17 @@ exports.getWorkOrderReassignSummary = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id)
       .select(
-        "workOrderNumber workOrderType category building status description",
+        "workOrderNumber workOrderType category building unit status description",
       )
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
       })
+      .populate(UNIT_POPULATE)
       .lean();
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
@@ -1061,6 +1321,7 @@ exports.getWorkOrderReassignSummary = async (req, res) => {
         description: workOrder.description || "—",
         address: workOrder.building?.formData?.address || "—",
         status: workOrder.status,
+        unit: workOrder.unit || null,
       },
     });
   } catch (err) {
@@ -1078,12 +1339,18 @@ exports.updateWorkOrder = async (req, res) => {
     const { id } = req.params;
     const updateData = { ...req.body };
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     if (updateData.dueDate) {
       validateFutureOrTodayDate(updateData.dueDate, "Due date");
     }
 
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) return sendError(res, "Work order not found", 404);
+
+    // Building / unit — before any file side effect and both update branches
+    const location = await applyLocationUpdate(req, updateData, workOrder);
+    if (!location.ok) return sendError(res, location.message, location.status);
 
     if (req.body.removeExistingFile === "true" && workOrder.fileUrl) {
       await deleteFile(workOrder.fileUrl);
@@ -1131,6 +1398,10 @@ exports.updateWorkOrder = async (req, res) => {
 
     // Never let "company" leak into a raw findByIdAndUpdate — it isn't a real field
     delete updateData.company;
+    // Assignment fields only change through the company/reassign paths
+    delete updateData.vendor;
+    delete updateData.assignedCompany;
+    delete updateData.vendorResponses;
 
     if (companyChanged) {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
@@ -1140,6 +1411,8 @@ exports.updateWorkOrder = async (req, res) => {
           403,
         );
       }
+
+      if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
       if (vendorIds.length === 0) {
@@ -1181,6 +1454,7 @@ exports.updateWorkOrder = async (req, res) => {
       })
         .populate("dynamicStatus", "name description")
         .populate("assignedCompany", "companyName");
+      AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "assigned", actionDetails: `Work order ${workOrder.workOrderNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       // Fire-and-forget notify — same helper already used at create time
       notifyVendorAssigned(updated, vendorIds).catch(console.error);
@@ -1198,6 +1472,7 @@ exports.updateWorkOrder = async (req, res) => {
       new: true,
       runValidators: true,
     }).populate("dynamicStatus", "name description");
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "updated", actionDetails: `Work order ${workOrder.workOrderNumber} updated`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order updated successfully", {
       workOrder: updated,
@@ -1213,6 +1488,8 @@ exports.updateWorkOrderStatus = async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findByIdAndUpdate(
       id,
       { status },
@@ -1220,6 +1497,7 @@ exports.updateWorkOrderStatus = async (req, res) => {
     );
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "status_changed", actionDetails: `Work order ${workOrder.workOrderNumber} status set to ${status}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order status updated successfully", {
       workOrder,
@@ -1257,6 +1535,7 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
       wo.vendorResponse = "accepted";
       wo.acceptedAt = new Date();
       await wo.save();
+      AuditService.logActivity({ entityType: "work_order", entityId: wo._id, action: "accepted", actionDetails: `Work order ${wo.workOrderNumber} accepted by vendor`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveAcceptDeclineReminder(wo._id, vendorId);
       await scheduleTenantContactReminder(wo);
       await resolveNotificationsForEntity(
@@ -1314,6 +1593,7 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
         409,
       );
     }
+    AuditService.logActivity({ entityType: "work_order", entityId: claimed._id, action: "accepted", actionDetails: `Work order ${claimed.workOrderNumber} accepted by vendor`, buildingId: claimed.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Mark everyone else invited as "superseded" and stop their reminders
     const otherVendorIds = claimed.vendorResponses
@@ -1394,6 +1674,7 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       wo.declinedDate = new Date();
       wo.status = "open";
       await wo.save();
+      AuditService.logActivity({ entityType: "work_order", entityId: wo._id, action: "declined", actionDetails: `Work order ${wo.workOrderNumber} declined by vendor`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveAcceptDeclineReminder(wo._id, vendorId);
       await resolveNotificationsForEntity(
         wo._id,
@@ -1440,6 +1721,7 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
     );
+    AuditService.logActivity({ entityType: "work_order", entityId: updated._id, action: "declined", actionDetails: `Work order ${updated.workOrderNumber} ${allDeclined ? "declined by all invited vendors" : "declined by one invited vendor"}`, buildingId: updated.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     if (allDeclined) {
       updated.vendorResponse = "declined";
       updated.dynamicStatus = declinedStatus._id;
@@ -1548,6 +1830,7 @@ exports.vendorUpdateWorkOrder = async (req, res) => {
     }
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "status_changed", actionDetails: `Work order ${workOrder.workOrderNumber} status updated by vendor`, changes: newStatus ? [{ field: "dynamicStatus", oldValue: previousStatusName || null, newValue: newStatus.name }] : [], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     if (updates.dynamicStatus) {
       await applyDynamicStatusChangeSideEffects(workOrder, previousStatusName);
@@ -1636,6 +1919,7 @@ exports.vendorBulkUpdateWorkOrderStatus = async (req, res) => {
       updateFields.status = "open";
     }
     await WorkOrder.updateMany({ _id: { $in: ids } }, { $set: updateFields });
+    AuditService.logMany(workOrders.map((wo) => ({ entityType: "work_order", entityId: wo._id, action: "status_changed", actionDetails: `Work order ${wo.workOrderNumber} status set to ${statusExists.name} (bulk)`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     await Promise.all(
       workOrders.map(async (wo) => {
@@ -1828,6 +2112,8 @@ exports.reviewDueDateExtension = async (req, res) => {
       );
     }
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder || !workOrder.dueDateExtension) {
       return sendError(res, "No extension request found", 404);
@@ -1931,6 +2217,13 @@ exports.markWorkOrderCompleted = async (req, res) => {
     const { note, keyReturnOption, invoiceOption, invoiceDescription } =
       req.body;
 
+    // Internal users: team scope (vendor path unchanged)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id))
+    )
+      return;
+
     const workOrder = await WorkOrder.findById(id).populate(
       "dynamicStatus",
       "name",
@@ -2003,7 +2296,7 @@ exports.markWorkOrderCompleted = async (req, res) => {
         const file = req.files[i];
         const metadata = invoiceMeta[i] || {};
         const fileType = getFileType(file.mimetype);
-        const invoiceUrl = await uploadFile(file, "uploads/invoices");
+        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders");
 
         await Document.create({
           fileName: metadata.fileName || file.originalname,
@@ -2092,6 +2385,7 @@ exports.markWorkOrderCompleted = async (req, res) => {
     });
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "completed", actionDetails: `Work order ${workOrder.workOrderNumber} marked completed${invoiceOption === "upload_now" ? " with invoice" : invoiceOption === "upload_later" ? ", invoice to follow" : ""}${note ? " (completion note added)" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "WORK_ORDER_COMPLETED",
@@ -2185,7 +2479,7 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       const metadata = invoiceMeta[i] || {};
 
       const fileType = getFileType(file.mimetype);
-      const invoiceUrl = await uploadFile(file, "uploads/documents");
+      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices");
 
       await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -2208,6 +2502,7 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
     });
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber} (${req.files.length} file(s))`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "INVOICE_UPLOADED",
@@ -2366,6 +2661,10 @@ exports.getWorkOrderTimeline = async (req, res) => {
     const skip = (page - 1) * limit;
     const includeMeta = req.query.includeMeta === "true";
 
+    // Internal team scope / vendor rule (same as GET /work-orders/:id)
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
+
     const workOrder = await WorkOrder.findById(workOrderId)
       .populate(
         "dueDateExtension.requestedBy",
@@ -2507,11 +2806,12 @@ exports.getVendorChatWorkOrders = async (req, res) => {
     const workOrders = await WorkOrder.find({
       vendor: vendorId,
     })
-      .select("_id workOrderNumber status")
+      .select("_id workOrderNumber status unit")
       .populate({
         path: "building",
         select: "formData.address",
       })
+      .populate(UNIT_POPULATE)
       .sort({ createdAt: -1 });
 
     return sendSuccess(res, "Chat work orders fetched", {
@@ -2535,6 +2835,7 @@ exports.getVendorChatEntities = async (req, res) => {
           number: "$workOrderNumber",
           status: "$status",
           building: "$building",
+          unit: { $ifNull: ["$unit", null] },
           createdAt: "$createdAt",
         },
       },
@@ -2549,6 +2850,7 @@ exports.getVendorChatEntities = async (req, res) => {
                 number: "$serviceAgreementNumber",
                 status: "$status",
                 building: "$building",
+                unit: { $ifNull: ["$unit", null] },
                 createdAt: "$createdAt",
               },
             },
@@ -2559,10 +2861,10 @@ exports.getVendorChatEntities = async (req, res) => {
     ];
 
     const entities = await WorkOrder.aggregate(pipeline);
-    const populated = await WorkOrder.populate(entities, {
-      path: "building",
-      select: "formData.address",
-    });
+    const populated = await WorkOrder.populate(entities, [
+      { path: "building", select: "formData.address" },
+      UNIT_POPULATE,
+    ]);
 
     return sendSuccess(res, "Chat entities fetched", { entities: populated });
   } catch (err) {
@@ -2574,6 +2876,9 @@ exports.getVendorChatEntities = async (req, res) => {
 exports.deleteWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
@@ -2583,6 +2888,7 @@ exports.deleteWorkOrder = async (req, res) => {
     await cancelAllReminders(workOrder._id);
 
     await WorkOrder.findByIdAndDelete(id);
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "deleted", actionDetails: `Work order ${workOrder.workOrderNumber} deleted`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order deleted successfully");
   } catch (err) {
@@ -2596,14 +2902,21 @@ exports.bulkDeleteWorkOrders = async (req, res) => {
     const { ids } = req.body;
     if (!ids?.length) return sendError(res, "No work order IDs provided", 400);
 
-    const workOrders = await WorkOrder.find({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getWorkOrderScope(req.user),
+    );
+
+    const workOrders = await WorkOrder.find(scopedFilter);
     for (const wo of workOrders) {
       if (wo.fileUrl) await deleteFile(wo.fileUrl);
       // ── REMINDER ENGINE: cancel reminders per entity ───────────────────
       await cancelAllReminders(wo._id);
     }
 
-    const result = await WorkOrder.deleteMany({ _id: { $in: ids } });
+    const result = await WorkOrder.deleteMany(scopedFilter);
+    AuditService.logMany(workOrders.map((wo) => ({ entityType: "work_order", entityId: wo._id, action: "deleted", actionDetails: `Work order ${wo.workOrderNumber} deleted (bulk)`, buildingId: wo.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
       `${result.deletedCount} work orders deleted successfully`,
@@ -2618,6 +2931,13 @@ exports.closeWorkOrder = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    // Internal users: team scope (vendor path unchanged)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, WO_GUARD, id, true))
+    )
+      return;
 
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) {
@@ -2656,6 +2976,7 @@ exports.closeWorkOrder = async (req, res) => {
     }
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "closed", actionDetails: `Work order ${workOrder.workOrderNumber} closed${comments ? " with comments" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     res.json({
       success: true,
@@ -2674,6 +2995,8 @@ exports.reopenWorkOrder = async (req, res) => {
     const { id } = req.params;
     const { comments } = req.body;
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
 
     if (!workOrder) {
@@ -2691,6 +3014,7 @@ exports.reopenWorkOrder = async (req, res) => {
     workOrder.completeDate = null;
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "reopened", actionDetails: `Work order ${workOrder.workOrderNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "open" }], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order reopened successfully", {
       workOrder,
@@ -2711,8 +3035,18 @@ exports.bulkCloseWorkOrders = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await WorkOrder.find(
+        withScope({ _id: { $in: ids } }, await getWorkOrderScope(req.user)),
+      )
+        .select("_id")
+        .lean()
+    ).map((wo) => wo._id);
+
     const result = await WorkOrder.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -2721,6 +3055,7 @@ exports.bulkCloseWorkOrders = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(inScopeIds.map((woId) => ({ entityType: "work_order", entityId: woId, action: "closed", actionDetails: "Work order closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -2753,6 +3088,8 @@ exports.reassignWorkOrder = async (req, res) => {
     }
     if (!assignTo) return sendError(res, "assignTo is required", 400);
 
+    if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
+
     const workOrder = await WorkOrder.findById(id);
     if (!workOrder) return sendError(res, "Work order not found", 404);
     if (workOrder.status === "closed") {
@@ -2766,6 +3103,15 @@ exports.reassignWorkOrder = async (req, res) => {
         "Approve this owner request before assigning a vendor.",
         409,
       );
+    }
+
+    // Company target must be in scope — re-sending to the current company is allowed
+    if (
+      targetType === "company" &&
+      String(assignTo) !== String(workOrder.assignedCompany || "") &&
+      !(await ensureAssignableCompany(req, res, assignTo))
+    ) {
+      return;
     }
 
     const defaultStatus = await WODynamicStatus.findOne({ isDefault: true });
@@ -2824,6 +3170,7 @@ exports.reassignWorkOrder = async (req, res) => {
     workOrder.reassignedBy = req.user._id;
 
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "assigned", actionDetails: `Work order ${workOrder.workOrderNumber} reassigned to a ${targetType === "vendor" ? "vendor" : "vendor company"}`, changes: [{ field: targetType === "vendor" ? "vendor" : "assignedCompany", oldValue: null, newValue: assignTo }], buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     await notifyVendorAssigned(workOrder, vendorIdsToNotify);
 
     const populated = await WorkOrder.findById(id)
@@ -2859,6 +3206,10 @@ exports.createInspectionRequest = async (req, res) => {
       status: keyIssued ? "pending" : "not_issued",
     };
 
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     // Number is taken only after the request is valid
     const inspectionRequest = await createWithSequence(
       InspectionRequest,
@@ -2866,6 +3217,7 @@ exports.createInspectionRequest = async (req, res) => {
         inspectionNumber: PENDING_NUMBER,
         inspectionType,
         building,
+        unit: location.unit,
         notes,
         assignedTo: assignedTo || undefined,
         keyIssued: keyIssued || false,
@@ -2881,6 +3233,7 @@ exports.createInspectionRequest = async (req, res) => {
         },
       },
     );
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "created", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} (${inspectionRequest.inspectionType}) created${assignedTo ? " and assigned" : ""}`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     //  Send response FIRST — never let notification delay it
     sendSuccess(
@@ -3085,16 +3438,20 @@ exports.getInspectionRequests = async (req, res) => {
         ],
       }).distinct("_id");
 
-      filter.$or = [
-        { inspectionNumber: regex },
-        { inspectionType: regex },
-        { status: regex },
-        { "assignedTo.preferredName": regex },
-        { building: { $in: buildingIds } },
-      ];
+      // AND with the team scope ($or above) instead of overwriting it
+      filter.$and = (filter.$and || []).concat({
+        $or: [
+          { inspectionNumber: regex },
+          { inspectionType: regex },
+          { status: regex },
+          { "assignedTo.preferredName": regex },
+          { building: { $in: buildingIds } },
+        ],
+      });
     }
 
     const inspectionRequests = await InspectionRequest.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -3130,7 +3487,10 @@ exports.getInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
     const inspectionRequest = await InspectionRequest.findById(id)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -3173,9 +3533,16 @@ exports.getInspectionRequestsByBuilding = async (req, res) => {
     } = req.query;
 
     if (!buildingId) return sendError(res, "Building ID is required", 400);
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     if (status && status !== "All") filter.status = status;
     if (inspectionType && inspectionType !== "All")
@@ -3192,6 +3559,7 @@ exports.getInspectionRequestsByBuilding = async (req, res) => {
 
     const [inspectionRequests, total] = await Promise.all([
       InspectionRequest.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -3230,6 +3598,8 @@ exports.updateInspectionRequest = async (req, res) => {
     const { id } = req.params;
     const updateData = { ...req.body };
 
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
     if (updateData.dueDate) {
       validateFutureOrTodayDate(updateData.dueDate, "Due date");
     }
@@ -3249,6 +3619,10 @@ exports.updateInspectionRequest = async (req, res) => {
     const oldRequest = await InspectionRequest.findById(id);
     if (!oldRequest) return sendError(res, "Inspection request not found", 404);
 
+    // Building / unit — before the update
+    const location = await applyLocationUpdate(req, updateData, oldRequest);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
     //  STEP 2: Check if assignee is actually changing
     const oldAssignedTo = oldRequest.assignedTo?.toString();
     const newAssignedTo = updateData.assignedTo?.toString();
@@ -3260,6 +3634,7 @@ exports.updateInspectionRequest = async (req, res) => {
       updateData,
       { new: true, runValidators: true },
     );
+    AuditService.logActivity({ entityType: "inspection_request", entityId: oldRequest._id, action: assigneeChanged ? "assigned" : updateData.status && updateData.status !== oldRequest.status ? "status_changed" : "updated", actionDetails: `Inspection request ${oldRequest.inspectionNumber} updated`, changes: inspectionRequest ? diffFields(oldRequest, inspectionRequest, IR_AUDIT_FIELDS) : [], buildingId: inspectionRequest?.building || oldRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // STEP 4: Send response immediately
     sendSuccess(res, "Inspection request updated successfully", {
@@ -3295,6 +3670,8 @@ exports.updateInspectionRequest = async (req, res) => {
 exports.confirmInspectionKeyReturn = async (req, res) => {
   const { id } = req.params;
 
+  if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
   const inspection = await InspectionRequest.findById(id);
   if (!inspection) return sendError(res, "Inspection not found", 404);
 
@@ -3317,8 +3694,9 @@ exports.confirmInspectionKeyReturn = async (req, res) => {
 exports.bulkConfirmInspectionKeyReturn = async (req, res) => {
   const { ids } = req.body;
 
+  // Team scope: out-of-scope ids are skipped (Admin unscoped)
   await InspectionRequest.updateMany(
-    { _id: { $in: ids } },
+    withScope({ _id: { $in: ids } }, await getInspectionScope(req.user)),
     {
       $set: {
         "keyReturn.status": "returned",
@@ -3337,6 +3715,8 @@ exports.closeInspectionRequest = async (req, res) => {
     const { id } = req.params;
     const { comments } = req.body;
 
+    if (!(await ensureInScope(req, res, IR_GUARD, id, true))) return;
+
     const inspectionRequest = await InspectionRequest.findById(id);
     if (!inspectionRequest) {
       return res
@@ -3349,6 +3729,7 @@ exports.closeInspectionRequest = async (req, res) => {
     if (comments) inspectionRequest.closingComments = comments;
 
     await inspectionRequest.save();
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "closed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} closed${comments ? " with comments" : ""}`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return res.json({
       success: true,
@@ -3372,8 +3753,18 @@ exports.bulkCloseInspectionRequests = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await InspectionRequest.find(
+        withScope({ _id: { $in: ids } }, await getInspectionScope(req.user)),
+      )
+        .select("_id")
+        .lean()
+    ).map((ir) => ir._id);
+
     const result = await InspectionRequest.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -3382,6 +3773,7 @@ exports.bulkCloseInspectionRequests = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(inScopeIds.map((irId) => ({ entityType: "inspection_request", entityId: irId, action: "closed", actionDetails: "Inspection request closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -3401,6 +3793,8 @@ exports.reopenInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
 
     const inspection = await InspectionRequest.findById(id);
 
@@ -3425,6 +3819,7 @@ exports.reopenInspectionRequest = async (req, res) => {
     inspection.reopenedBy = req.user._id;
 
     await inspection.save();
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspection._id, action: "reopened", actionDetails: `Inspection request ${inspection.inspectionNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "pending" }], buildingId: inspection.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Inspection request reopened successfully", {
       inspectionRequest: inspection,
@@ -3442,10 +3837,14 @@ exports.reopenInspectionRequest = async (req, res) => {
 exports.deleteInspectionRequest = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, IR_GUARD, id))) return;
+
     const inspectionRequest = await InspectionRequest.findByIdAndDelete(id);
 
     if (!inspectionRequest)
       return sendError(res, "Inspection request not found", 404);
+    AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "deleted", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} deleted`, buildingId: inspectionRequest.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Inspection request deleted successfully", {
       inspectionRequest,
@@ -3470,7 +3869,15 @@ exports.bulkDeleteInspectionRequests = async (req, res) => {
       });
     }
 
-    const result = await InspectionRequest.deleteMany({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getInspectionScope(req.user),
+    );
+
+    const found = await InspectionRequest.find(scopedFilter).select("building inspectionNumber").lean().catch(() => []);
+    const result = await InspectionRequest.deleteMany(scopedFilter);
+    AuditService.logMany(found.map((ir) => ({ entityType: "inspection_request", entityId: ir._id, action: "deleted", actionDetails: `Inspection request ${ir.inspectionNumber} deleted (bulk)`, buildingId: ir.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -3525,9 +3932,14 @@ exports.createServiceAgreement = async (req, res) => {
     let resolvedVendor = null;
 
     if (vendor) {
+      if (!(await isValidVendorUser(vendor))) {
+        return sendError(res, "Invalid vendor", 400);
+      }
       assignmentType = "direct";
       resolvedVendor = vendor;
     } else if (company) {
+      if (!(await ensureAssignableCompany(req, res, company))) return;
+
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
@@ -3554,27 +3966,57 @@ exports.createServiceAgreement = async (req, res) => {
       ).startDate;
     }
 
-    const serviceAgreement = await ServiceAgreement.create({
-      _id,
-      serviceAgreementNumber,
-      baseAgreementNumber,
-      recurringGroupId: isRecurring ? _id : undefined,
-      cycleNumber,
-      cycleLetter,
-      nextCycleStartDate,
-      category: resolvedCategory,
-      building,
-      description,
-      startDate,
-      endDate,
-      recurringSchedule,
-      assignmentType,
-      assignedCompany: assignmentType === "company" ? company : undefined,
-      vendor: resolvedVendor,
-      vendorResponses,
-      fileUrl,
-      createdBy: req.user._id,
-    });
+    // Building / unit (flag OFF → no checks, unit never stored)
+    const location = await resolveCreateLocation(req, building, req.body.unit);
+    if (!location.ok) return sendError(res, location.message, location.status);
+
+    // Validate → upload file → take number → save
+    const serviceAgreement = await createWithSequence(
+      ServiceAgreement,
+      {
+        _id,
+        serviceAgreementNumber: PENDING_NUMBER,
+        baseAgreementNumber: PENDING_NUMBER,
+        recurringGroupId: isRecurring ? _id : undefined,
+        cycleNumber,
+        cycleLetter,
+        nextCycleStartDate,
+        category: resolvedCategory,
+        building,
+        unit: location.unit,
+        description,
+        startDate,
+        endDate,
+        recurringSchedule,
+        assignmentType,
+        assignedCompany: assignmentType === "company" ? company : undefined,
+        vendor: resolvedVendor,
+        vendorResponses,
+        fileUrl: null,
+        createdBy: req.user._id,
+      },
+      {
+        sequenceName: "serviceAgreement",
+        // Upload only once we know the agreement is valid (no orphan files)
+        afterValidate: async (doc) => {
+          if (req.file) {
+            doc.fileUrl = await uploadFile(
+              req.file,
+              "uploads/Repair/serviceAgreements",
+            );
+          }
+        },
+        assignNumber: (doc, seq) => {
+          const base = `SA #${seq.toString().padStart(4, "0")}`;
+          doc.baseAgreementNumber = base;
+          doc.serviceAgreementNumber = buildCycleAgreementNumber(
+            base,
+            cycleLetter,
+          );
+        },
+      },
+    );
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "created", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} created (${serviceAgreement.category}${serviceAgreement.recurringSchedule ? `, ${serviceAgreement.recurringSchedule}` : ""})`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(
       res,
@@ -3730,6 +4172,7 @@ exports.getServiceAgreements = async (req, res) => {
 
     // Query with population
     const serviceAgreements = await ServiceAgreement.find(filter)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
@@ -3782,11 +4225,19 @@ exports.getServiceAgreementById = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Internal users: team scope (vendors keep their own check below)
+    if (
+      req.user.role !== "Vendor" &&
+      !(await ensureInScope(req, res, SA_GUARD, id))
+    )
+      return;
+
     const serviceAgreement = await ServiceAgreement.findById(id)
+      .populate(UNIT_POPULATE)
       .populate({
         path: "building",
         select:
-          "buildingAbbreviation formData.city formData.address formData.fullAddress portfolio status",
+          "buildingAbbreviation formData.city formData.address formData.fullAddress formData.buildingName portfolio status",
         populate: {
           path: "portfolio",
           select: "portfolioAbbreviation formData.name",
@@ -3867,18 +4318,37 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
       page = 1,
       limit = 10,
       status,
+      company,
       vendor,
       category,
       dueDate,
     } = req.query;
 
     if (!buildingId) return sendError(res, "Building ID is required", 400);
+    if (!mongoose.isValidObjectId(buildingId)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+    if (!(await isBuildingInScope(req.user, buildingId))) {
+      return sendError(res, "Building not found", 404);
+    }
+
+    const hasCompanyFilter = company && company !== "All";
+    if (hasCompanyFilter && !mongoose.isValidObjectId(company)) {
+      return sendError(res, "Invalid company id", 400);
+    }
 
     const skip = (page - 1) * limit;
-    const filter = { building: buildingId };
+    // Parent → { building: id } (unchanged); unit → unit OR legacy building match
+    const filter = await buildBuildingOrUnitMatch(buildingId);
 
     if (status && status !== "All") filter.status = status;
-    if (vendor && vendor !== "All") filter.vendor = vendor;
+    // Company (pool or a vendor of the company); vendor kept as fallback
+    if (hasCompanyFilter) {
+      const companyScope = await buildCompanyScopeFilter(company);
+      filter.$and = (filter.$and || []).concat(companyScope);
+    } else if (vendor && vendor !== "All") {
+      filter.vendor = vendor;
+    }
     if (category && category !== "All") filter.category = category;
 
     if (dueDate && dueDate !== "All") {
@@ -3891,6 +4361,7 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
 
     const [serviceAgreements, total] = await Promise.all([
       ServiceAgreement.find(filter)
+        .populate(UNIT_POPULATE)
         .populate({
           path: "building",
           select:
@@ -3934,12 +4405,15 @@ exports.getServiceAgreementReassignSummary = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     const sa = await ServiceAgreement.findById(id)
-      .select("serviceAgreementNumber category building status description")
+      .select("serviceAgreementNumber category building unit status description")
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
       })
+      .populate(UNIT_POPULATE)
       .lean();
 
     if (!sa) return sendError(res, "Service agreement not found", 404);
@@ -3952,6 +4426,7 @@ exports.getServiceAgreementReassignSummary = async (req, res) => {
         description: sa.description || "—",
         address: sa.building?.formData?.address || "—",
         status: sa.status,
+        unit: sa.unit || null,
       },
     });
   } catch (err) {
@@ -3985,6 +4460,7 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
       }
       sa.vendorResponse = "accepted";
       await sa.save();
+      AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "accepted", actionDetails: `Service agreement ${sa.serviceAgreementNumber} accepted by vendor`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveNotificationsForEntity(
         sa._id,
         "SERVICE_AGREEMENT_ASSIGNED",
@@ -4040,6 +4516,7 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
         409,
       );
     }
+    AuditService.logActivity({ entityType: "service_agreement", entityId: claimed._id, action: "accepted", actionDetails: `Service agreement ${claimed.serviceAgreementNumber} accepted by vendor`, buildingId: claimed.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     const otherVendorIds = claimed.vendorResponses
       .filter(
@@ -4116,6 +4593,7 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
       sa.vendorResponse = "declined";
       sa.declinedDate = new Date();
       await sa.save();
+      AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "declined", actionDetails: `Service agreement ${sa.serviceAgreementNumber} declined by vendor`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
       await resolveNotificationsForEntity(
         sa._id,
         "SERVICE_AGREEMENT_ASSIGNED",
@@ -4163,6 +4641,7 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
     );
+    AuditService.logActivity({ entityType: "service_agreement", entityId: updated._id, action: "declined", actionDetails: `Service agreement ${updated.serviceAgreementNumber} ${allDeclined ? "declined by all invited vendors" : "declined by one invited vendor"}`, buildingId: updated.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     if (allDeclined) {
       updated.vendorResponse = "declined";
       updated.declinedDate = new Date();
@@ -4320,6 +4799,7 @@ exports.getVendorServiceAgreements = async (req, res) => {
         "building",
         "formData.address formData.fullAddress formData.city buildingAbbreviation status",
       )
+      .populate(UNIT_POPULATE)
       .sort(sortQuery)
       .skip(skip)
       .limit(limit);
@@ -4380,6 +4860,8 @@ exports.updateServiceAgreement = async (req, res) => {
     const { id } = req.params;
     const updateData = { ...req.body };
 
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     // Empty recurring schedule from the edit form means "no schedule"
     if ("recurringSchedule" in updateData) {
       updateData.recurringSchedule = toNullableEnum(
@@ -4391,13 +4873,17 @@ exports.updateServiceAgreement = async (req, res) => {
       updateData.fileUrl = null;
     }
 
-    if (req.file) {
-      updateData.fileUrl = `/uploads/Repair/serviceAgreements/${req.file.filename}`;
-    }
-
     const serviceAgreement = await ServiceAgreement.findById(id);
     if (!serviceAgreement)
       return sendError(res, "Service agreement not found", 404);
+
+    // Building / unit — before any file side effect and both update branches
+    const location = await applyLocationUpdate(
+      req,
+      updateData,
+      serviceAgreement,
+    );
+    if (!location.ok) return sendError(res, location.message, location.status);
 
     if (updateData.startDate || updateData.endDate) {
       if (updateData.endDate) {
@@ -4449,6 +4935,8 @@ exports.updateServiceAgreement = async (req, res) => {
         );
       }
 
+      if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
+
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
       if (vendorIds.length === 0) {
         return sendError(
@@ -4476,6 +4964,7 @@ exports.updateServiceAgreement = async (req, res) => {
         new: true,
         runValidators: true,
       }).populate("assignedCompany", "companyName");
+      AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "assigned", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       await Promise.all(
         vendorIds.map((vendorId) =>
@@ -4502,6 +4991,7 @@ exports.updateServiceAgreement = async (req, res) => {
       new: true,
       runValidators: true,
     });
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "updated", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} updated`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Service agreement updated successfully", {
       serviceAgreement: updated,
@@ -4519,10 +5009,14 @@ exports.updateServiceAgreement = async (req, res) => {
 exports.deleteServiceAgreement = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     const serviceAgreement = await ServiceAgreement.findByIdAndDelete(id);
 
     if (!serviceAgreement)
       return sendError(res, "Service agreement not found", 404);
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "deleted", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} deleted`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     if (serviceAgreement.fileUrl) await deleteFile(serviceAgreement.fileUrl);
 
@@ -4547,12 +5041,19 @@ exports.bulkDeleteServiceAgreements = async (req, res) => {
     if (!ids?.length)
       return sendError(res, "No service agreement IDs provided", 400);
 
-    const agreements = await ServiceAgreement.find({ _id: { $in: ids } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const scopedFilter = withScope(
+      { _id: { $in: ids } },
+      await getServiceAgreementScope(req.user),
+    );
+
+    const agreements = await ServiceAgreement.find(scopedFilter);
     for (const sa of agreements) {
       if (sa.fileUrl) await deleteFile(sa.fileUrl);
     }
 
-    const result = await ServiceAgreement.deleteMany({ _id: { $in: ids } });
+    const result = await ServiceAgreement.deleteMany(scopedFilter);
+    AuditService.logMany(agreements.map((sa) => ({ entityType: "service_agreement", entityId: sa._id, action: "deleted", actionDetails: `Service agreement ${sa.serviceAgreementNumber} deleted (bulk)`, buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
     return sendSuccess(
       res,
       `${result.deletedCount} service agreements deleted successfully`,
@@ -4572,6 +5073,8 @@ exports.closeServiceAgreement = async (req, res) => {
     const { id } = req.params;
     const { comments } = req.body;
 
+    if (!(await ensureInScope(req, res, SA_GUARD, id, true))) return;
+
     const serviceAgreement = await ServiceAgreement.findById(id);
     if (!serviceAgreement) {
       return res
@@ -4586,6 +5089,7 @@ exports.closeServiceAgreement = async (req, res) => {
     }
 
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "closed", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} closed${comments ? " with comments" : ""}`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     res.json({
       success: true,
@@ -4609,8 +5113,21 @@ exports.bulkCloseServiceAgreements = async (req, res) => {
       });
     }
 
+    // Team scope: out-of-scope ids are skipped (Admin unscoped); audit only
+    // the ids that are actually updated
+    const inScopeIds = (
+      await ServiceAgreement.find(
+        withScope(
+          { _id: { $in: ids } },
+          await getServiceAgreementScope(req.user),
+        ),
+      )
+        .select("_id")
+        .lean()
+    ).map((sa) => sa._id);
+
     const result = await ServiceAgreement.updateMany(
-      { _id: { $in: ids } },
+      { _id: { $in: inScopeIds } },
       {
         $set: {
           status: "closed",
@@ -4619,6 +5136,7 @@ exports.bulkCloseServiceAgreements = async (req, res) => {
         },
       },
     );
+    AuditService.logMany(inScopeIds.map((saId) => ({ entityType: "service_agreement", entityId: saId, action: "closed", actionDetails: "Service agreement closed (bulk close)", performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return res.json({
       success: true,
@@ -4638,6 +5156,8 @@ exports.reopenServiceAgreement = async (req, res) => {
   try {
     const { id } = req.params;
     const { comments } = req.body;
+
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
     const serviceAgreement = await ServiceAgreement.findById(id);
 
@@ -4662,6 +5182,7 @@ exports.reopenServiceAgreement = async (req, res) => {
     serviceAgreement.reopenedBy = req.user._id;
 
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "reopened", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} reopened`, changes: [{ field: "status", oldValue: "closed", newValue: "open" }], buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Service agreement reopened successfully", {
       serviceAgreement,
@@ -4693,6 +5214,8 @@ exports.reassignServiceAgreement = async (req, res) => {
     }
     if (!assignTo) return sendError(res, "assignTo is required", 400);
 
+    if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
+
     const sa = await ServiceAgreement.findById(id);
     if (!sa) return sendError(res, "Service agreement not found", 404);
     if (sa.status === "closed") {
@@ -4716,6 +5239,14 @@ exports.reassignServiceAgreement = async (req, res) => {
       sa.vendorResponses = [];
       vendorIdsToNotify = [vendorUser._id];
     } else {
+      // Company target must be in scope — re-sending to the current company is allowed
+      if (
+        String(assignTo) !== String(sa.assignedCompany || "") &&
+        !(await ensureAssignableCompany(req, res, assignTo))
+      ) {
+        return;
+      }
+
       const vendorIds = await resolveCompanyVendorIds(assignTo);
       if (vendorIds.length === 0) {
         return sendError(
@@ -4742,6 +5273,7 @@ exports.reassignServiceAgreement = async (req, res) => {
     sa.awaitingCycleRouting = false;
 
     await sa.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: sa._id, action: "assigned", actionDetails: `Service agreement ${sa.serviceAgreementNumber} reassigned to a ${targetType === "vendor" ? "vendor" : "vendor company"}`, changes: [{ field: targetType === "vendor" ? "vendor" : "assignedCompany", oldValue: null, newValue: assignTo }], buildingId: sa.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await Promise.all(
       vendorIdsToNotify.map((vendorId) =>

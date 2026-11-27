@@ -21,11 +21,11 @@ const IMPERSONATABLE_ROLES = ["OfficeAdmin", "BrokerageAdmin"];
 
 exports.createBrokerageAdmin = async (req, res) => {
   try {
-    const { user, error, status } = await createUserAccount(req.body, {
+    const { user, error, status, code } = await createUserAccount(req.body, {
       role: "BrokerageAdmin",
       createdBy: req.user.id,
     });
-    if (error) return sendError(res, error, status);
+    if (error) return sendError(res, error, status, code && { code });
 
     return sendSuccess(
       res,
@@ -58,11 +58,11 @@ exports.createOfficeAdmin = async (req, res) => {
       return sendError(res, "Role must be OfficeAdmin only", 400);
     }
 
-    const { user, error, status } = await createUserAccount(req.body, {
+    const { user, error, status, code } = await createUserAccount(req.body, {
       role: "OfficeAdmin",
       createdBy: req.user.id,
     });
-    if (error) return sendError(res, error, status);
+    if (error) return sendError(res, error, status, code && { code });
 
     return sendSuccess(
       res,
@@ -87,8 +87,10 @@ exports.createInternalUser = async (req, res) => {
     const lpm = resolveLpmFlag(req.body.isLPM, role);
     if (lpm.error) return sendError(res, lpm.error, 400);
 
-    const { user, error, status } = await createUserAccount(req.body, { role });
-    if (error) return sendError(res, error, status);
+    const { user, error, status, code } = await createUserAccount(req.body, {
+      role,
+    });
+    if (error) return sendError(res, error, status, code && { code });
 
     if (lpm.value === true) {
       await setLpmStatus({ user, isLPM: true, performer: req.user, req });

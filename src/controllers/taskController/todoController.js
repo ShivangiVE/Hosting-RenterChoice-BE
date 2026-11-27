@@ -7,7 +7,57 @@ const Counter = require("../../utils/Counter");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const { createNotification } = require("../../services/notificationService");
 const { getIO } = require("../../../socket");
-const resolveTeamUserIds = require("../../utils/resolveTeamUserIds");
+const {
+  getTodoScope,
+  withTeamScope,
+  ensureTodoInScope,
+} = require("../../utils/taskScope");
+const AuditService = require("../../services/auditService");
+const {
+  diffFields,
+  TODO_AUDIT_FIELDS,
+} = require("../../services/audit/diffFields");
+
+// Fields the edit modals send (EditTodoModal / MyTodos / by-tags pages);
+// status, createdBy, completedAt and closingComments only change through
+// their own endpoints
+const TODO_EDITABLE_FIELDS = [
+  "category",
+  "description",
+  "tags",
+  "assignedTo",
+  "todoColor",
+];
+// Only well-formed building / portfolio tags are stored; anything else
+// (e.g. "building:undefined") is silently dropped
+const TAG_PATTERN = /^(building|portfolio):[0-9a-fA-F]{24}$/;
+const cleanTags = (tags) => {
+  if (tags === undefined || tags === null) return tags;
+  const list = Array.isArray(tags) ? tags : [tags];
+  return list.filter((t) => typeof t === "string" && TAG_PATTERN.test(t));
+};
+
+const pickFields = (src, keys) =>
+  keys.reduce(
+    (out, key) => (src[key] !== undefined ? { ...out, [key]: src[key] } : out),
+    {},
+  );
+
+// Audit (fire-and-forget — never awaited, never fails the request).
+// No building/portfolio hints: todo rows stay off those feeds.
+const todoLabel = (todo) => todo?.todoNumber || "Todo";
+const todoAuditEntry = (req, todo, action, actionDetails, changes = []) => ({
+  entityType: "todo",
+  entityId: todo._id,
+  action,
+  actionDetails,
+  changes,
+  performedBy: req.user._id,
+  ipAddress: req.ip,
+  userAgent: req.get("User-Agent"),
+});
+const auditTodo = (...args) =>
+  AuditService.logActivity(todoAuditEntry(...args)).catch(() => {});
 
 //  Increment (used only when creating)
 const getNextSequence = async (sequenceName) => {
@@ -72,7 +122,7 @@ exports.createTodo = async (req, res) => {
       todoNumber: "PENDING",
       category,
       description,
-      tags,
+      tags: cleanTags(tags),
       assignedTo,
       todoColor: todoColor || undefined,
       status: "In Progress",
@@ -111,6 +161,7 @@ exports.createTodo = async (req, res) => {
     todo.todoNumber = formatSequence("TODO", nextNumber);
 
     await todo.save();
+    auditTodo(req, todo, "created", `${todoLabel(todo)} created`);
 
     sendSuccess(res, "Todo created successfully", { todo }, 201);
 
@@ -151,16 +202,10 @@ exports.getTodos = async (req, res) => {
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
 
-    const allowedUserIds = await resolveTeamUserIds(req.user);
+    // Team scope is ANDed at query time, so ?user / myView stay inside it
+    const teamScope = await getTodoScope(req.user);
 
     let filter = {};
-
-    if (allowedUserIds !== null) {
-      filter.$or = [
-        { createdBy: { $in: allowedUserIds } },
-        { assignedTo: { $in: allowedUserIds } },
-      ];
-    }
 
     const { category, user, assignedTo, tags, todoColor, status, myView } =
       req.query;
@@ -187,6 +232,8 @@ exports.getTodos = async (req, res) => {
     } else if (user) {
       filter.$or = [{ assignedTo: user }, { createdBy: user }];
     }
+
+    filter = withTeamScope(filter, teamScope);
 
     const [todos, total] = await Promise.all([
       Todo.find(filter)
@@ -240,7 +287,7 @@ exports.getTodosByTags = async (req, res) => {
     // Prefix each tag with tagType
     const prefixedTags = tagArray.map((tag) => `${tagType}:${tag}`);
 
-    const filter = {
+    let filter = {
       tags: { $in: prefixedTags },
     };
 
@@ -257,6 +304,9 @@ exports.getTodosByTags = async (req, res) => {
     if (req.query.status) {
       filter.status = req.query.status;
     }
+
+    // Team scope (Admin unscoped)
+    filter = withTeamScope(filter, await getTodoScope(req.user));
 
     const [todos, total] = await Promise.all([
       Todo.find(filter)
@@ -296,6 +346,8 @@ exports.getTodoDetails = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureTodoInScope(req, res, id))) return;
+
     const todo = await Todo.findById(id)
       .populate("category", "name")
       .populate("assignedTo", "preferredName email")
@@ -327,7 +379,17 @@ exports.getTodoDetails = async (req, res) => {
 exports.updateTodo = async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData = { ...req.body };
+
+    if (!(await ensureTodoInScope(req, res, id))) return;
+
+    // Whitelist: only the editable fields (+ the attachments keep-list)
+    const updateData = pickFields(req.body, [
+      ...TODO_EDITABLE_FIELDS,
+      "existingAttachments",
+    ]);
+    if (updateData.tags !== undefined) {
+      updateData.tags = cleanTags(updateData.tags);
+    }
 
     
     if (updateData.assignedTo === "") delete updateData.assignedTo;
@@ -411,6 +473,21 @@ exports.updateTodo = async (req, res) => {
       .populate("assignedTo", "preferredName email")
       .populate("createdBy", "preferredName email");
 
+    // Audit: only fields that actually changed; reassignment → "assigned"
+    if (todo) {
+      const changes = diffFields(existingTodo, todo, TODO_AUDIT_FIELDS);
+      if (changes.length) {
+        const reassigned = changes.some((c) => c.field === "assignedTo");
+        auditTodo(
+          req,
+          todo,
+          reassigned ? "assigned" : "updated",
+          `${todoLabel(todo)} ${reassigned ? "reassigned" : "updated"}`,
+          changes,
+        );
+      }
+    }
+
     sendSuccess(res, "Todo updated successfully", { todo });
 
     const newAssignee = updateData.assignedTo;
@@ -453,6 +530,8 @@ exports.closeTodo = async (req, res) => {
     const { id } = req.params;
     const { closingComments } = req.body;
 
+    if (!(await ensureTodoInScope(req, res, id))) return;
+
     const todo = await Todo.findById(id);
     if (!todo) return sendError(res, "Todo not found", 404);
 
@@ -469,10 +548,22 @@ exports.closeTodo = async (req, res) => {
       return sendError(res, "Todo is already closed", 400);
     }
 
+    const before = {
+      status: todo.status,
+      closingComments: todo.closingComments,
+    };
     todo.status = "Completed";
     todo.completedAt = new Date();
     if (closingComments) todo.closingComments = closingComments;
     await todo.save();
+    // closingComments is text-only in the diff ("changed", never the text)
+    auditTodo(
+      req,
+      todo,
+      "completed",
+      `${todoLabel(todo)} closed`,
+      diffFields(before, todo, ["status", "closingComments"]),
+    );
 
     return sendSuccess(res, "Todo closed successfully", { todo });
   } catch (err) {
@@ -489,8 +580,12 @@ exports.bulkCloseTodos = async (req, res) => {
       return sendError(res, "No todos selected for bulk close", 400);
     }
 
-    const todos = await Todo.find({ _id: { $in: todoIds } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const todos = await Todo.find(
+      withTeamScope({ _id: { $in: todoIds } }, await getTodoScope(req.user)),
+    );
     const results = [];
+    const auditEntries = [];
 
     for (const todo of todos) {
       // Security check: only creator or assigned user can close
@@ -515,11 +610,24 @@ exports.bulkCloseTodos = async (req, res) => {
         continue;
       }
 
+      const before = {
+        status: todo.status,
+        closingComments: todo.closingComments,
+      };
       todo.status = "Completed";
       todo.completedAt = new Date();
       todo.closingComments =
         "Note: To add comments, please close todos individually.";
       await todo.save();
+      auditEntries.push(
+        todoAuditEntry(
+          req,
+          todo,
+          "completed",
+          `${todoLabel(todo)} closed (bulk)`,
+          diffFields(before, todo, ["status", "closingComments"]),
+        ),
+      );
 
       results.push({
         todoId: todo._id,
@@ -527,6 +635,8 @@ exports.bulkCloseTodos = async (req, res) => {
         message: "Todo closed successfully",
       });
     }
+    // One batched write, only for todos actually closed
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk close operation completed", { results });
   } catch (err) {
@@ -539,6 +649,8 @@ exports.deleteTodo = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureTodoInScope(req, res, id))) return;
+
     // Find the todo first
     const todo = await Todo.findById(id);
     if (!todo) return sendError(res, "Todo not found", 404);
@@ -550,6 +662,7 @@ exports.deleteTodo = async (req, res) => {
     for (const att of todo.attachments) await deleteFile(att.fileUrl);
     // Delete todo
     await Todo.findByIdAndDelete(id);
+    auditTodo(req, todo, "deleted", `${todoLabel(todo)} deleted`);
     return sendSuccess(res, "Todo deleted successfully");
   } catch (err) {
     return sendError(res, err.message || "Failed to delete todo", 500);
@@ -564,9 +677,13 @@ exports.bulkDeleteTodos = async (req, res) => {
       return sendError(res, "No todos selected for bulk delete", 400);
     }
 
-    const todos = await Todo.find({ _id: { $in: todoIds } });
+    // Team scope: out-of-scope ids are skipped (Admin unscoped)
+    const todos = await Todo.find(
+      withTeamScope({ _id: { $in: todoIds } }, await getTodoScope(req.user)),
+    );
 
     const results = [];
+    const auditEntries = [];
 
     for (const todo of todos) {
       // Security check: only creator can delete
@@ -582,12 +699,17 @@ exports.bulkDeleteTodos = async (req, res) => {
       for (const att of todo.attachments) await deleteFile(att.fileUrl);
 
       await Todo.findByIdAndDelete(todo._id);
+      auditEntries.push(
+        todoAuditEntry(req, todo, "deleted", `${todoLabel(todo)} deleted (bulk)`),
+      );
       results.push({
         todoId: todo._id,
         status: "success",
         message: "Todo deleted successfully",
       });
     }
+    // One batched write, only for todos actually deleted
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk delete operation completed", { results });
   } catch (err) {

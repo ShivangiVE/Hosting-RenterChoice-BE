@@ -23,6 +23,38 @@ const {
 } = require("../../utils/noteSourceTypes");
 const { resolveCompanyId } = require("../../utils/companyScope");
 const AuditService = require("../../services/auditService");
+const { findContactInScope } = require("../../utils/contactCardScope");
+const {
+  getTeamIds,
+  isBuildingInScope,
+  isPortfolioInScope,
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+} = require("../../utils/buildingScope");
+const {
+  REPAIR_SOURCE_TYPES,
+  repairEntityLabel,
+  canAccessRepairEntity,
+  ensureRepairEntityAccess,
+  canAccessLinkedRecord,
+} = require("../../utils/repairScope");
+
+const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
+const isInternalUser = (user) => !EXTERNAL_ROLES.includes(user.role);
+
+// "<Entity> not found" for entity types a vendor may not open
+const ENTITY_LABELS = { task: "Task", todo: "Todo", contact: "Contact" };
+
+// Contact source: invalid id → 400, missing / out of scope → 404
+const contactRejection = async (req, contactId) => {
+  if (!mongoose.isValidObjectId(contactId)) return ["Invalid contact id", 400];
+  if (!(await findContactInScope(req, contactId))) {
+    return ["Contact not found", 404];
+  }
+  return null;
+};
+const entityLabel = (type) =>
+  repairEntityLabel(type) || ENTITY_LABELS[type] || "Record";
 const {
   ownerCanAccessDocument,
   getOwnerDocumentScope,
@@ -37,6 +69,29 @@ exports.uploadDocuments = async (req, res) => {
 
     const { building, portfolio, documents, workOrder, sourceType, sourceId } =
       req.body;
+
+    // Team scope: building / portfolio must be in the caller's scope
+    // (multer already wrote the files — remove them on rejection)
+    const rejectUpload = (message, code) => {
+      req.files.forEach((file) => fs.unlinkSync(file.path));
+      return sendError(res, message, code);
+    };
+    if (building) {
+      if (!mongoose.isValidObjectId(building)) {
+        return rejectUpload("Invalid building id", 400);
+      }
+      if (!(await isBuildingInScope(req.user, building))) {
+        return rejectUpload("Building not found", 404);
+      }
+    }
+    if (portfolio) {
+      if (!mongoose.isValidObjectId(portfolio)) {
+        return rejectUpload("Invalid portfolio id", 400);
+      }
+      if (!(await isPortfolioInScope(req.user, portfolio))) {
+        return rejectUpload("Portfolio not found", 404);
+      }
+    }
 
     // Validate building if provided
     if (building) {
@@ -60,8 +115,23 @@ exports.uploadDocuments = async (req, res) => {
       }
     }
 
-    // Validate workorder if provided
+    // WO / SA / IR parent: invalid id → 400, out of scope → 404
+    // (temp files removed on rejection)
+    const rejectRepairParent = async (type, parentId) => {
+      const label = repairEntityLabel(type);
+      if (!mongoose.isValidObjectId(parentId)) {
+        return rejectUpload(`Invalid ${label.toLowerCase()} id`, 400);
+      }
+      if (!(await canAccessRepairEntity(req, type, parentId))) {
+        return rejectUpload(`${label} not found`, 404);
+      }
+      return null;
+    };
+
+    // Validate workorder if provided (must be in the caller's team scope)
     if (workOrder) {
+      const rejected = await rejectRepairParent("workOrder", workOrder);
+      if (rejected) return rejected;
       const workOrderExists = await WorkOrder.findById(workOrder);
       if (!workOrderExists) {
         req.files.forEach((file) => fs.unlinkSync(file.path));
@@ -78,6 +148,17 @@ exports.uploadDocuments = async (req, res) => {
         } catch {}
       });
       return sendError(res, sourceError.message, sourceError.status);
+    }
+
+    // WO / SA / IR source must be in the caller's team scope
+    if (REPAIR_SOURCE_TYPES.includes(sourceType)) {
+      const rejected = await rejectRepairParent(sourceType, sourceId);
+      if (rejected) return rejected;
+    }
+    // Contact source must be in the caller's team scope (temp files removed)
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return rejectUpload(...rejected);
     }
 
     const companyId = await resolveCompanyId({
@@ -157,6 +238,7 @@ exports.uploadDocuments = async (req, res) => {
 
       uploadedDocuments.push(document);
     }
+    if (building || portfolio) AuditService.logMany(uploadedDocuments.map((d) => ({ entityType: "document", entityId: d._id, action: "uploaded", actionDetails: `Document "${d.fileName}" uploaded`, buildingId: building || null, portfolioId: portfolio || null, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return sendSuccess(
       res,
@@ -546,6 +628,10 @@ exports.getDocuments = async (req, res) => {
       ];
     }
 
+    // Team scope: documents uploaded by the caller's team (Admin unscoped)
+    const teamIds = await getTeamIds(req.user);
+    if (teamIds !== null) filter.uploadedBy = { $in: teamIds };
+
     // Fetch documents with pagination
     const [documents, total] = await Promise.all([
       Document.find(filter)
@@ -587,6 +673,7 @@ exports.getDocumentsByBuilding = async (req, res) => {
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
     }
+    if (!(await ensureBuildingInScope(req, res, buildingId))) return;
 
     let filter = { building: buildingId };
 
@@ -654,6 +741,8 @@ exports.getDocumentsByPortfolio = async (req, res) => {
       return sendError(res, "Portfolio ID is required", 400);
     }
 
+    if (!(await ensurePortfolioInScope(req, res, portfolioId))) return;
+
     let filter = { portfolio: portfolioId };
 
     // File type filter
@@ -713,6 +802,10 @@ exports.getDocumentsByWorkOrder = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const { category, startDate, endDate } = req.query;
+
+    // Parent work order: internal team scope / vendor rule
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
 
     let filter = { workOrder: workOrderId };
 
@@ -779,6 +872,22 @@ exports.getDocumentsByEntity = async (req, res) => {
     // This route allows Vendors; company documents are internal only
     if (sourceType === "company" && req.user.role === "Vendor") {
       return sendError(res, "You are not allowed to view these documents", 403);
+    }
+    // Vendors: only their entity types (work order / service agreement)
+    if (req.user.role === "Vendor" && !getVendorEntityConfig(sourceType)) {
+      return sendError(res, `${entityLabel(sourceType)} not found`, 404);
+    }
+    // WO / SA / IR parent: internal team scope / vendor rule
+    if (
+      REPAIR_SOURCE_TYPES.includes(sourceType) &&
+      !(await ensureRepairEntityAccess(req, res, sourceType, sourceId))
+    ) {
+      return;
+    }
+    // Contact: team scope (same rule as the Contacts list)
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return sendError(res, ...rejected);
     }
 
     const page = parseInt(req.query.page) || 1;
@@ -853,6 +962,14 @@ exports.getDocumentById = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
     return sendSuccess(res, "Document fetched successfully", { document });
   } catch (err) {
     console.error("Error fetching document:", err);
@@ -870,6 +987,16 @@ exports.updateDocument = async (req, res) => {
     if (!document) {
       return sendError(res, "Document not found", 404);
     }
+
+    // Team scope: the document's current parent (WO / SA / IR, else
+    // building / portfolio) must be in scope, and so must any new
+    // building / portfolio being set
+    if (!(await canAccessLinkedRecord(req, document))) {
+      return sendError(res, "Document not found", 404);
+    }
+    if (building && !(await ensureBuildingInScope(req, res, building))) return;
+    if (portfolio && !(await ensurePortfolioInScope(req, res, portfolio)))
+      return;
 
     // Update category
     if (category !== undefined) {
@@ -911,6 +1038,7 @@ exports.updateDocument = async (req, res) => {
     if (description !== undefined) document.description = description.trim();
 
     await document.save();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "updated", actionDetails: `Document "${document.fileName}" updated`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate updated document
     await document.populate([
@@ -954,8 +1082,17 @@ exports.deleteDocument = async (req, res) => {
       }
     }
 
+    // Internal users: the document's parent must be in scope (vendor unchanged)
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
     await deleteFile(document.fileUrl);
     await document.deleteOne();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "deleted", actionDetails: `Document "${document.fileName}" deleted`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Document deleted successfully");
   } catch (err) {
@@ -993,6 +1130,14 @@ exports.getDocumentViewUrl = async (req, res) => {
     if (
       req.user.role === "Owner" &&
       !(await ownerCanAccessDocument(document, req.user._id))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
     ) {
       return sendError(res, "Document not found", 404);
     }
@@ -1036,6 +1181,14 @@ exports.downloadDocument = async (req, res) => {
     if (
       req.user.role === "Owner" &&
       !(await ownerCanAccessDocument(document, req.user._id))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
     ) {
       return sendError(res, "Document not found", 404);
     }

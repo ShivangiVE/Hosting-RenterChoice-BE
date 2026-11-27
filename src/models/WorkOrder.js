@@ -60,6 +60,12 @@ const workOrderSchema = new mongoose.Schema(
       ref: "Building",
       required: true,
     },
+    // Optional unit inside a multi-unit `building` (building stays the parent)
+    unit: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
     description: { type: String, required: true },
 
     assignmentType: {
@@ -210,6 +216,10 @@ const workOrderSchema = new mongoose.Schema(
 );
 
 workOrderSchema.index({ building: 1, status: 1, createdAt: -1 });
+workOrderSchema.index(
+  { unit: 1, status: 1, createdAt: -1 },
+  { partialFilterExpression: { unit: { $type: "objectId" } } },
+);
 
 workOrderSchema.pre("save", function (next) {
   if (this.status === "closed" && !this.invoiceUploaded) {

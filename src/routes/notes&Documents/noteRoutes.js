@@ -47,7 +47,7 @@ router.post(
   vendorCreateNoteForEntity,
 );
 
-router.get("/", protect, authorize(...ALLOWED_ROLES), getNotes);
+router.get("/", protect, authorize("Admin"), getNotes);
 
 router.get(
   "/building/:buildingId",

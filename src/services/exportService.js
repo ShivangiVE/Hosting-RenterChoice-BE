@@ -3,6 +3,23 @@ const path = require("path");
 const PdfPrinter = require("pdfmake");
 const ExcelJS = require("exceljs");
 
+// Unit label for unit-level WO / SA / IR rows — same rules as the FE
+// unitLabel(): "Unit 2" kept as-is, "3B" → "Unit 3B", else abbreviation.
+const unitText = (unit) => {
+  if (!unit || typeof unit !== "object") return "";
+  const unitNumber = String(unit.unitNumber ?? "").trim();
+  if (unitNumber) {
+    return /^unit\b/i.test(unitNumber) ? unitNumber : `Unit ${unitNumber}`;
+  }
+  return String(unit.buildingAbbreviation ?? "").trim();
+};
+
+// "<building> · <unit>" when the row has a unit; otherwise `base` unchanged
+const withUnit = (base, unit) => {
+  const label = unitText(unit);
+  return label ? `${base} · ${label}` : base;
+};
+
 function buildTagPills(tagArray = [], buildings = [], portfolios = []) {
   if (!Array.isArray(tagArray) || tagArray.length === 0) {
     return [{ text: "—", fontSize: 9 }];
@@ -199,10 +216,12 @@ const DOCUMENT_CONFIGS = {
       { label: "Category", value: formatCategory(item.category, categories) },
       {
         label: "Building",
-        value:
+        value: withUnit(
           item.building?.formData?.address ||
-          item.building?.buildingAbbreviation ||
-          "—",
+            item.building?.buildingAbbreviation ||
+            "—",
+          item.unit,
+        ),
       },
       {
         label: "Vendor",
@@ -249,10 +268,12 @@ const DOCUMENT_CONFIGS = {
             item.vendor.technicianName || ""
           }`.trim()
         : "N/A",
-      Building:
+      Building: withUnit(
         item.building?.formData?.address ||
-        item.building?.buildingAbbreviation ||
-        "—",
+          item.building?.buildingAbbreviation ||
+          "—",
+        item.unit,
+      ),
       Status: item.status || "—",
       "Dynamic Status": item.dynamicStatus?.name || "—",
       "Due Date": item.dueDate
@@ -296,10 +317,12 @@ const DOCUMENT_CONFIGS = {
       { label: "Category", value: item.category?.name || item.category || "—" },
       {
         label: "Building",
-        value:
+        value: withUnit(
           item.building?.formData?.address ||
-          item.building?.buildingAbbreviation ||
-          "—",
+            item.building?.buildingAbbreviation ||
+            "—",
+          item.unit,
+        ),
       },
       {
         label: "Vendor",
@@ -328,10 +351,12 @@ const DOCUMENT_CONFIGS = {
       "#": index + 1,
       "Service Agreement #": item.serviceAgreementNumber || "—",
       Category: item.category?.name || item.category || "—",
-      Building:
+      Building: withUnit(
         item.building?.formData?.address ||
-        item.building?.buildingAbbreviation ||
-        "—",
+          item.building?.buildingAbbreviation ||
+          "—",
+        item.unit,
+      ),
       Vendor: item.vendor
         ? `${item.vendor.companyName || ""} ${
             item.vendor.technicianName || ""
@@ -371,10 +396,12 @@ const DOCUMENT_CONFIGS = {
       { label: "Type of Inspection", value: item.inspectionType || "—" },
       {
         label: "Building",
-        value:
+        value: withUnit(
           item.building?.formData?.address ||
-          item.building?.buildingAbbreviation ||
-          "—",
+            item.building?.buildingAbbreviation ||
+            "—",
+          item.unit,
+        ),
       },
       {
         label: "Portfolio",
@@ -404,10 +431,12 @@ const DOCUMENT_CONFIGS = {
       "#": index + 1,
       "Inspection #": item.inspectionNumber || "—",
       "Type of Inspection": item.inspectionType || "—",
-      Building:
+      Building: withUnit(
         item.building?.formData?.address ||
-        item.building?.buildingAbbreviation ||
-        "—",
+          item.building?.buildingAbbreviation ||
+          "—",
+        item.unit,
+      ),
       Portfolio:
         item.building?.portfolio?.portfolioAbbreviation ||
         item.building?.portfolio?.formData?.name ||

@@ -27,11 +27,15 @@ exports.getEligibleServiceAgreementsForScheduling = async (req, res) => {
 
     const serviceAgreements = await ServiceAgreement.find(filter)
       .select(
-        "serviceAgreementNumber building startDate endDate vendorResponse",
+        "serviceAgreementNumber building unit startDate endDate vendorResponse",
       )
       .populate({
         path: "building",
         select: "buildingAbbreviation formData.address",
+      })
+      .populate({
+        path: "unit",
+        select: "unitNumber buildingAbbreviation formData.address",
       })
       .sort({ startDate: 1, createdAt: -1 })
       .lean();

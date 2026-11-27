@@ -29,6 +29,8 @@ const {
   verifyInvoiceFileSignature,
 } = require("../../utils/fileSignatureValidator");
 const fs = require("fs/promises");
+const { resolveCompanyId } = require("../../utils/companyScope");
+const AuditService = require("../../services/auditService");
 
 exports.createInvoiceDraft = async (req, res) => {
   let fileUrl;
@@ -244,6 +246,7 @@ exports.finalizeInvoiceLater = async (req, res) => {
       validateKey: false,
     });
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber}${workOrder.building?.formData?.address ? ` — ${workOrder.building.formData.address}` : ""}`, buildingId: workOrder.building?._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "INVOICE_UPLOADED",
@@ -324,6 +327,7 @@ exports.finalizeServiceAgreementInvoice = async (req, res) => {
     serviceAgreement.lastInvoiceUploadedAt = new Date();
     serviceAgreement.invoiceDocuments.push(doc._id);
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "uploaded", actionDetails: `Invoice uploaded for service agreement ${serviceAgreement.serviceAgreementNumber}`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     invoice.status = "posted";
     await invoice.save();

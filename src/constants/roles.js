@@ -61,6 +61,18 @@ const PAYMENT_INFO_REVIEWER_ROLES = ["Admin", "OfficeAdmin", "InternalTeam"];
 // Who can be a Licensed Property Manager: Team Admins + internal team users
 const LPM_ELIGIBLE_ROLES = ["OfficeAdmin", ...TEAM_ROLES];
 
+// Who can create / change / remove team users (Office Admin routes)
+const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
+
+// Lower admins allowed to run a scoped force password reset (when enabled)
+const FORCE_RESET_SCOPED_ADMIN_ROLES = ["BrokerageAdmin", "OfficeAdmin"];
+
+// Roles each lower admin may force-reset (never their own role or above)
+const FORCE_RESET_TARGET_ROLES = {
+  BrokerageAdmin: [...BROKERAGE_STAFF_ROLES, "OfficeAdmin", ...TEAM_ROLES],
+  OfficeAdmin: [...TEAM_ROLES],
+};
+
 module.exports = {
   INTERNAL_TEAM,
   INTERNAL_TEAM_ROLES,
@@ -76,4 +88,7 @@ module.exports = {
   OWNER_REQUEST_REVIEWER_ROLES,
   PAYMENT_INFO_REVIEWER_ROLES,
   LPM_ELIGIBLE_ROLES,
+  TEAM_MANAGER_ROLES,
+  FORCE_RESET_SCOPED_ADMIN_ROLES,
+  FORCE_RESET_TARGET_ROLES,
 };

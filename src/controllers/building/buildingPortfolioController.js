@@ -3,9 +3,13 @@ const Building = require("../../models/Building");
 const FormTemplate = require("../../models/FormTemplate");
 const Portfolio = require("../../models/Portfolio");
 const User = require("../../models/User");
+const Contact = require("../../models/ContactCards/Contact");
 const WorkOrder = require("../../models/WorkOrder");
+const ServiceAgreement = require("../../models/ServiceAgreement");
+const InspectionRequestModel = require("../../models/InspectionRequest");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const AuditService = require("../../services/auditService");
+const { diffFormDoc } = require("../../services/audit/diffFields");
 const { generateAccountNumber } = require("../../utils/generateAccountNumber");
 const {
   invalidateSessionsForOwnersWithNoActivePortfolio,
@@ -25,6 +29,14 @@ const notifyAttachedOwners = (portfolioId, ownerIds) => {
 };
 const { sendSuccess, sendError } = require("../../utils/response");
 const { buildOpenWorkOrderMatch } = require("../workOrder/workOrderQueryBuilder");
+const {
+  isBuildingInScope,
+  isPortfolioInScope,
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+  getPortfolioScopeFilter,
+} = require("../../utils/buildingScope");
+const { findInspectionInScope } = require("../../utils/repairScope");
 
 const validateAgainstTemplate = (template, formData) => {
   const errors = [];
@@ -86,6 +98,40 @@ const validateAgainstTemplate = (template, formData) => {
   return errors;
 };
 
+exports.validateAgainstTemplate = validateAgainstTemplate;
+
+const ALLOWED_PORTFOLIO_STATUSES = ["Active", "Deactivated"];
+
+async function findActivePortfolioOrError(portfolioId) {
+  const portfolio = await Portfolio.findById(portfolioId).select("status");
+  if (!portfolio) return { error: "Selected portfolio not found", status: 404 };
+  if (portfolio.status === "Deactivated") {
+    return {
+      error:
+        "Cannot attach a building to a deactivated portfolio. Reactivate the portfolio first.",
+      status: 400,
+    };
+  }
+  return { error: null };
+}
+
+// Portfolio assignment: must be in the caller's team scope (Admin unscoped,
+// so Admin keeps findActivePortfolioOrError's exact behaviour)
+async function findAssignablePortfolioOrError(user, portfolioId) {
+  if (!(await isPortfolioInScope(user, portfolioId))) {
+    return { error: "Portfolio not found", status: 404 };
+  }
+  return findActivePortfolioOrError(portfolioId);
+}
+
+// IR sent with an inspection/marketing form: must exist, be on this building
+// and be in the caller's IR scope
+// (unit-level IR → its unit's forms; building-level IR → unchanged)
+async function isRequestForBuilding(req, requestId, buildingId) {
+  const ir = await findInspectionInScope(req, requestId, "building unit");
+  return Boolean(ir) && String(ir.unit || ir.building) === String(buildingId);
+}
+
 const normalizeBoolean = (val) => {
   if (typeof val === "boolean") return val;
   if (typeof val === "string")
@@ -100,7 +146,6 @@ async function saveSubmission(formType, formData, userId) {
 
     const defaultFields = {
       address: "",
-      fullAddress: "",
       buildingType: "",
       unitType: "",
       buildingName: "",
@@ -159,17 +204,23 @@ const validateBuildingNumbers = (data) =>
 // create buildings
 exports.createBuilding = async (req, res) => {
   try {
+    // Optional: without an active building template only the core checks run
     const template = await FormTemplate.findOne({
       formType: "building",
       isActive: true,
     });
-    if (!template)
-      return sendError(res, "Building form template not found", 404);
 
     const formData = req.body;
 
+    if (!formData.portfolio) {
+      return sendError(res, "Portfolio is required", 400);
+    }
+
     if (formData.portfolio) {
-      const check = await findActivePortfolioOrError(formData.portfolio);
+      const check = await findAssignablePortfolioOrError(
+        req.user,
+        formData.portfolio,
+      );
       if (check.error) return sendError(res, check.error, check.status);
     }
 
@@ -201,10 +252,11 @@ exports.createBuilding = async (req, res) => {
     if (numberErrors.length)
       return sendError(res, numberErrors.join(", "), 400);
 
-    const errors = validateAgainstTemplate(template, formData);
+    const errors = template ? validateAgainstTemplate(template, formData) : [];
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     const doc = await saveSubmission("building", formData, req.user._id);
+    AuditService.logActivity({ entityType: "building", entityId: doc._id, action: "created", actionDetails: `Building ${doc.buildingAbbreviation || doc.formData?.address || doc._id} created`, buildingId: doc._id, portfolioId: doc.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
     return sendSuccess(res, "Building created", { building: doc }, 201);
   } catch (err) {
     return sendError(res, err.message || "Failed to create building", 500);
@@ -215,6 +267,10 @@ exports.createBuilding = async (req, res) => {
 exports.getBuildingDetails = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation")
@@ -273,6 +329,87 @@ exports.getBuildingDetails = async (req, res) => {
     return sendError(
       res,
       err.message || "Failed to fetch building details",
+      500,
+    );
+  }
+};
+
+// Owners attached to a building through its portfolio
+exports.getBuildingOwners = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return sendError(res, "Invalid building id", 400);
+    }
+
+    // Team scope (shared building rule) — Admin unscoped
+    if (!(await isBuildingInScope(req.user, id))) {
+      return sendError(res, "Building not found", 404);
+    }
+
+    const building = await Building.findById(id).select("portfolio").lean();
+    if (!building) return sendError(res, "Building not found", 404);
+
+    const portfolio = building.portfolio
+      ? await Portfolio.findById(building.portfolio)
+          .select("portfolioName status owners")
+          .lean()
+      : null;
+    if (!portfolio) {
+      return sendSuccess(res, "Building owners fetched", {
+        portfolio: null,
+        owners: [],
+      });
+    }
+
+    const owners = portfolio.owners?.length
+      ? await User.find({
+          _id: { $in: portfolio.owners },
+          role: "Owner",
+          isActive: true,
+        })
+          .select("preferredName firstName lastName fullName email phone")
+          .lean()
+      : [];
+
+    // Contact card ids for all owners in one query (active cards only)
+    const contactByUser = new Map();
+    if (owners.length) {
+      const contacts = await Contact.find({
+        user: { $in: owners.map((o) => o._id) },
+        contactType: "Owner",
+        isActive: true,
+      })
+        .select("_id user")
+        .lean();
+      for (const c of contacts) {
+        const key = String(c.user);
+        if (!contactByUser.has(key)) contactByUser.set(key, c._id);
+      }
+    }
+
+    return sendSuccess(res, "Building owners fetched", {
+      portfolio: {
+        id: portfolio._id,
+        name: portfolio.portfolioName,
+        status: portfolio.status,
+      },
+      owners: owners.map((o) => ({
+        ownerId: o._id,
+        contactCardId: contactByUser.get(String(o._id)) || null,
+        name:
+          o.preferredName ||
+          [o.firstName, o.lastName].filter(Boolean).join(" ") ||
+          o.fullName ||
+          "",
+        phone: o.phone || "",
+        email: o.email || "",
+      })),
+    });
+  } catch (err) {
+    return sendError(
+      res,
+      err.message || "Failed to fetch building owners",
       500,
     );
   }
@@ -387,7 +524,7 @@ exports.getAllBuildings = async (req, res) => {
     if (sortBy) {
       const sortableFieldMap = {
         address: "formData.address",
-        fullAddress: "formData.fullAddress",
+        fullAddress: "formData.address", // legacy sort key → address
         unitType: "formData.unitType",
         monthlyRent: "formData.monthlyRent",
         status: "status",
@@ -446,7 +583,9 @@ exports.getBuildingsList = async (req, res) => {
     }
 
     const buildings = await Building.find(query)
-      .select("buildingAbbreviation formData.address formData.city portfolio")
+      .select(
+        "buildingAbbreviation formData.address formData.city formData.buildingType portfolio isMultiUnit",
+      )
       .populate("portfolio", "portfolioAbbreviation")
       .lean();
 
@@ -458,6 +597,8 @@ exports.getBuildingsList = async (req, res) => {
       address: b.formData?.address || "",
       city: b.formData?.city || "",
       portfolio: b.portfolio,
+      isMultiUnit: b.isMultiUnit === true,
+      buildingType: b.formData?.buildingType || "",
     }));
 
     return sendSuccess(res, "Building list fetched", {
@@ -474,6 +615,8 @@ exports.updateBuilding = async (req, res) => {
     const { id } = req.params;
     const { inspectionData, marketingData, ...formData } = req.body;
 
+    if (!(await ensureBuildingInScope(req, res, id))) return;
+
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
 
@@ -489,12 +632,11 @@ exports.updateBuilding = async (req, res) => {
       }
     });
 
+    // Optional: without an active building template only the core checks run
     const template = await FormTemplate.findOne({
       formType: "building",
       isActive: true,
     });
-    if (!template)
-      return sendError(res, "Building form template not found", 404);
 
     if (formData.isMultiUnit !== undefined) {
       const nextIsMultiUnit = normalizeBoolean(formData.isMultiUnit);
@@ -531,7 +673,7 @@ exports.updateBuilding = async (req, res) => {
       );
     }
 
-    const errors = validateAgainstTemplate(template, formData);
+    const errors = template ? validateAgainstTemplate(template, formData) : [];
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     // Validate inspection data if provided
@@ -585,7 +727,12 @@ exports.updateBuilding = async (req, res) => {
     }
 
     if (formData.portfolio !== undefined) {
-      const check = await findActivePortfolioOrError(formData.portfolio);
+      // Moving to another portfolio → it must be in scope; re-saving the
+      // current one keeps the existing check only
+      const check =
+        String(formData.portfolio) !== String(building.portfolio)
+          ? await findAssignablePortfolioOrError(req.user, formData.portfolio)
+          : await findActivePortfolioOrError(formData.portfolio);
       if (check.error) return sendError(res, check.error, check.status);
       building.portfolio = formData.portfolio;
     }
@@ -622,44 +769,52 @@ exports.bulkUpdateBuildings = async (req, res) => {
     }
 
     const results = [];
+    const auditEntries = [];
+
+    // Fetched once; optional: without an active building template only the
+    // core checks run
+    const template = await FormTemplate.findOne({
+      formType: "building",
+      isActive: true,
+    });
 
     for (const update of updates) {
       const { id, ...formData } = update;
 
-      const building = await Building.findById(id);
+      // Out-of-scope ids look like missing ones (Admin unscoped)
+      const building = (await isBuildingInScope(req.user, id))
+        ? await Building.findById(id)
+        : null;
       if (!building) {
         results.push({ id, success: false, message: "Building not found" });
         continue;
       }
 
-      // fetch template once per building (kept here, since template may differ by type)
-      const template = await FormTemplate.findOne({
-        formType: "building",
-        isActive: true,
-      });
-      if (!template) {
-        results.push({ id, success: false, message: "Template not found" });
-        continue;
-      }
       const mergedData = {
         ...(building.formData?.toObject?.() || building.formData),
         ...formData,
       };
 
       // validate merged data
-      const errors = validateAgainstTemplate(template, mergedData);
+      const errors = template
+        ? validateAgainstTemplate(template, mergedData)
+        : [];
       if (errors.length) {
         results.push({ id, success: false, message: errors.join(", ") });
         continue;
       }
 
+      const auditChanges = diffFormDoc(building, formData, Object.keys(formData));
       // Apply updates to top-level fields
       if (formData.buildingAbbreviation !== undefined) {
         building.buildingAbbreviation = formData.buildingAbbreviation;
       }
 
       if (formData.portfolio !== undefined) {
-        const check = await findActivePortfolioOrError(formData.portfolio);
+        const check =
+          String(formData.portfolio) !== String(building.portfolio)
+            ? await findAssignablePortfolioOrError(req.user, formData.portfolio)
+            : await findActivePortfolioOrError(formData.portfolio);
         if (check.error) {
           results.push({ id, success: false, message: check.error });
           continue;
@@ -670,9 +825,11 @@ exports.bulkUpdateBuildings = async (req, res) => {
       building.formData = mergedData;
 
       await building.save();
+      auditEntries.push({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Building ${building.buildingAbbreviation || building.formData?.address || building._id} updated (bulk)`, changes: auditChanges, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") });
 
       results.push({ id, success: true, building });
     }
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk update completed", { results });
   } catch (err) {
@@ -689,6 +846,8 @@ exports.deleteBuilding = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensureBuildingInScope(req, res, id))) return;
+
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
 
@@ -703,7 +862,34 @@ exports.deleteBuilding = async (req, res) => {
       }
     }
 
+    // Unit only: block while any unfinished WO / SA / IR is assigned to it.
+    // Terminal statuses per model enum (an owner-cancelled WO is also "closed").
+    if (building.parentBuilding) {
+      const activeOn = (terminal) => ({
+        unit: building._id,
+        status: { $nin: terminal },
+      });
+      const [hasWO, hasSA, hasIR] = await Promise.all([
+        WorkOrder.exists(activeOn(["closed"])),
+        ServiceAgreement.exists(activeOn(["closed"])),
+        InspectionRequestModel.exists(activeOn(["completed", "closed"])),
+      ]);
+      const blocking = [
+        hasWO && "work orders",
+        hasSA && "service agreements",
+        hasIR && "inspection requests",
+      ].filter(Boolean);
+      if (blocking.length) {
+        return sendError(
+          res,
+          `This unit has open ${blocking.join(" / ")}`,
+          409,
+        );
+      }
+    }
+
     await building.deleteOne();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "deleted", actionDetails: `${building.parentBuilding ? `Unit ${building.unitNumber}` : `Building ${building.buildingAbbreviation || building.formData?.address || building._id}`} deleted`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building deleted successfully");
   } catch (err) {
@@ -715,6 +901,10 @@ exports.deleteBuilding = async (req, res) => {
 exports.getBuildingWithInspection = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation");
@@ -754,6 +944,10 @@ exports.getBuildingWithInspection = async (req, res) => {
 exports.getBuildingWithMarketing = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+
     const building = await Building.findById(id)
       .populate("createdBy", "preferredName email")
       .populate("portfolio", "portfolioAbbreviation");
@@ -795,6 +989,12 @@ exports.updateBuildingInspection = async (req, res) => {
   try {
     const { id } = req.params;
     const { inspectionData, requestId } = req.body;
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+    if (requestId && !(await isRequestForBuilding(req, requestId, id))) {
+      return sendError(res, "Inspection request not found", 404);
+    }
 
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
@@ -841,6 +1041,7 @@ exports.updateBuildingInspection = async (req, res) => {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
+            AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "completed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} completed (inspection form filled)`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
           }
         }
       } else {
@@ -851,6 +1052,7 @@ exports.updateBuildingInspection = async (req, res) => {
     }
 
     await building.save();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Inspection form updated for ${building.buildingAbbreviation || building.formData?.address || "building"}`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building inspection data updated successfully", {
       building,
@@ -869,6 +1071,12 @@ exports.updateBuildingMarketing = async (req, res) => {
   try {
     const { id } = req.params;
     const { marketingData, requestId } = req.body; // Add requestId from request
+
+    if (!(await ensureBuildingInScope(req, res, id, { allowClerkAssigned: true })))
+      return;
+    if (requestId && !(await isRequestForBuilding(req, requestId, id))) {
+      return sendError(res, "Inspection request not found", 404);
+    }
 
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
@@ -909,6 +1117,7 @@ exports.updateBuildingMarketing = async (req, res) => {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
+            AuditService.logActivity({ entityType: "inspection_request", entityId: inspectionRequest._id, action: "completed", actionDetails: `Inspection request ${inspectionRequest.inspectionNumber} completed (marketing form filled)`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
           }
         }
       } else {
@@ -919,6 +1128,7 @@ exports.updateBuildingMarketing = async (req, res) => {
     }
 
     await building.save();
+    AuditService.logActivity({ entityType: "building", entityId: building._id, action: "updated", actionDetails: `Marketing form updated for ${building.buildingAbbreviation || building.formData?.address || "building"}`, buildingId: building.parentBuilding || building._id, portfolioId: building.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Building marketing data updated successfully", {
       building,
@@ -1014,6 +1224,7 @@ exports.createPortfolio = async (req, res) => {
       owners: validOwners,
       createdBy: req.user._id,
     });
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "created", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} (${portfolio.portfolioName}) created${validOwners.length ? ` with ${validOwners.length} owner(s)` : ""}`, portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     notifyAttachedOwners(portfolio._id, validOwners);
 
@@ -1046,6 +1257,12 @@ exports.createPortfolio = async (req, res) => {
 exports.getPortfolioDetails = async (req, res) => {
   try {
     const { id } = req.params;
+
+    if (
+      !(await ensurePortfolioInScope(req, res, id, { allowClerkAssigned: true }))
+    )
+      return;
+
     const portfolio = await Portfolio.findById(id)
       .populate("createdBy", "preferredName email")
       .populate(
@@ -1286,6 +1503,8 @@ exports.updatePortfolio = async (req, res) => {
     const formData = req.body;
     const { ownerIds, ...portfolioData } = formData;
 
+    if (!(await ensurePortfolioInScope(req, res, id))) return;
+
     // Ensure portfolio exists
     const portfolio = await Portfolio.findById(id);
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
@@ -1312,6 +1531,7 @@ exports.updatePortfolio = async (req, res) => {
     const errors = validateAgainstTemplate(template, portfolioData);
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
+    const auditBefore = portfolio.toObject();
     const ownersBefore = new Set(portfolio.owners.map(String));
 
     // Validate and update owners if provided
@@ -1337,6 +1557,7 @@ exports.updatePortfolio = async (req, res) => {
     portfolio.formData = { ...portfolio.formData, ...portfolioData };
 
     await portfolio.save();
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} updated`, changes: diffFormDoc(auditBefore, portfolio, [...Object.keys(portfolioData), ...(ownerIds ? ["owners"] : [])]), portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     notifyAttachedOwners(
       portfolio._id,
@@ -1365,11 +1586,15 @@ exports.bulkUpdatePortfolios = async (req, res) => {
     }
 
     const results = [];
+    const auditEntries = [];
 
     for (const update of updates) {
       const { id, ...formData } = update;
 
-      const portfolio = await Portfolio.findById(id);
+      // Out-of-scope ids look like missing ones (Admin unscoped)
+      const portfolio = (await isPortfolioInScope(req.user, id))
+        ? await Portfolio.findById(id)
+        : null;
       if (!portfolio) {
         results.push({ id, success: false, message: "Portfolio not found" });
         continue;
@@ -1395,6 +1620,7 @@ exports.bulkUpdatePortfolios = async (req, res) => {
         continue;
       }
 
+      const auditBefore = portfolio.toObject();
       // Apply updates
       if (formData.portfolioName !== undefined)
         portfolio.portfolioName = formData.portfolioName;
@@ -1404,9 +1630,11 @@ exports.bulkUpdatePortfolios = async (req, res) => {
       portfolio.formData = mergedData;
 
       await portfolio.save();
+      auditEntries.push({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} updated (bulk)`, changes: diffFormDoc(auditBefore, portfolio, Object.keys(formData)), portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") });
 
       results.push({ id, success: true, portfolio });
     }
+    AuditService.logMany(auditEntries).catch(() => {});
 
     return sendSuccess(res, "Bulk update completed", { results });
   } catch (err) {
@@ -1434,7 +1662,13 @@ exports.updatePortfolioStatus = async (req, res) => {
       );
     }
 
-    const portfolios = await Portfolio.find({ _id: { $in: ids } })
+    // Team scope: out-of-scope ids end up in `notFound` (Admin unscoped)
+    const scopeFilter = await getPortfolioScopeFilter(req.user);
+    const portfolios = await Portfolio.find(
+      scopeFilter
+        ? { $and: [{ _id: { $in: ids } }, scopeFilter] }
+        : { _id: { $in: ids } },
+    )
       .select("_id portfolioAbbreviation owners status")
       .lean();
 
@@ -1517,10 +1751,13 @@ exports.deletePortfolio = async (req, res) => {
   try {
     const { id } = req.params;
 
+    if (!(await ensurePortfolioInScope(req, res, id))) return;
+
     const portfolio = await Portfolio.findById(id);
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
 
     await portfolio.deleteOne();
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "deleted", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} deleted`, portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Portfolio deleted successfully");
   } catch (err) {
@@ -1532,6 +1769,13 @@ exports.deletePortfolio = async (req, res) => {
 exports.getBuildingsByPortfolio = async (req, res) => {
   try {
     const { portfolioId } = req.params;
+
+    if (
+      !(await ensurePortfolioInScope(req, res, portfolioId, {
+        allowClerkAssigned: true,
+      }))
+    )
+      return;
 
     // Ensure portfolio exists
     const portfolio = await Portfolio.findById(portfolioId)
@@ -1597,6 +1841,9 @@ exports.getPortfolioStats = async (req, res) => {
     if (!mongoose.isValidObjectId(id)) {
       return sendError(res, "Invalid portfolio id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, id))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const exists = await Portfolio.exists({ _id: id });
     if (!exists) return sendError(res, "Portfolio not found", 404);
@@ -1642,6 +1889,9 @@ exports.getBuildingStats = async (req, res) => {
     if (!mongoose.isValidObjectId(id)) {
       return sendError(res, "Invalid building id", 400);
     }
+    if (!(await isBuildingInScope(req.user, id))) {
+      return sendError(res, "Building not found", 404);
+    }
 
     const building = await Building.findById(id)
       .select("isMultiUnit parentBuilding formData.monthlyRent")
@@ -1658,8 +1908,15 @@ exports.getBuildingStats = async (req, res) => {
 
     const buildingIds = [building._id, ...units.map((u) => u._id)];
 
+    // Unit → its unit-level WOs + legacy rows stored with building = unit;
+    // parent / single building → unchanged
     const openWorkOrders = await WorkOrder.countDocuments(
-      await buildOpenWorkOrderFilter(buildingIds),
+      building.parentBuilding
+        ? {
+            $or: [{ unit: building._id }, { building: building._id }],
+            ...(await buildOpenWorkOrderMatch()),
+          }
+        : await buildOpenWorkOrderFilter(buildingIds),
     );
 
     // Rent: multi-unit → total of the units' rents; otherwise its own rent
@@ -1787,6 +2044,13 @@ exports.updatePortfolioSummary = async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isValidObjectId(id)) {
     return sendError(res, "Invalid portfolio id", 400);
+  }
+  try {
+    if (!(await isPortfolioInScope(req.user, id))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
+  } catch (err) {
+    return sendError(res, err.message || "Failed to update portfolio", 500);
   }
 
   const session = await mongoose.startSession();
@@ -1958,6 +2222,9 @@ exports.addOwnersToPortfolio = async (req, res) => {
     if (!mongoose.isValidObjectId(portfolioId)) {
       return sendError(res, "Invalid portfolio id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const rawIds = Array.isArray(req.body?.ownerIds) ? req.body.ownerIds : [];
     const ownerIds = [...new Set(rawIds.map(String))];
@@ -2050,6 +2317,9 @@ exports.resendOwnerInvite = async (req, res) => {
     ) {
       return sendError(res, "Invalid id", 400);
     }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
 
     const portfolio = await Portfolio.findOne({
       _id: portfolioId,
@@ -2120,6 +2390,16 @@ exports.removeOwnerFromPortfolio = async (req, res) => {
   try {
     const { portfolioId, ownerId } = req.params;
 
+    if (!mongoose.isValidObjectId(portfolioId)) {
+      return sendError(res, "Invalid portfolio id", 400);
+    }
+    if (!mongoose.isValidObjectId(ownerId)) {
+      return sendError(res, "Invalid owner id", 400);
+    }
+    if (!(await isPortfolioInScope(req.user, portfolioId))) {
+      return sendError(res, "Portfolio not found", 404);
+    }
+
     const portfolio = await Portfolio.findByIdAndUpdate(
       portfolioId,
       { $pull: { owners: ownerId } },
@@ -2127,6 +2407,7 @@ exports.removeOwnerFromPortfolio = async (req, res) => {
     ).populate("owners", "preferredName email");
 
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
+    AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Owner removed from portfolio ${portfolio.portfolioAbbreviation}`, changes: [{ field: "owners", oldValue: [ownerId], newValue: null }], portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Owner removed from portfolio", { portfolio });
   } catch (err) {

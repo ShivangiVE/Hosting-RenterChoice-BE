@@ -33,5 +33,6 @@ const portfolioSchema = new mongoose.Schema(
 );
 
 portfolioSchema.index({ owners: 1, status: 1 });
+portfolioSchema.index({ createdBy: 1 });
 
 module.exports = mongoose.model("Portfolio", portfolioSchema);

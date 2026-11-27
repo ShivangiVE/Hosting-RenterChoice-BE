@@ -196,4 +196,6 @@ contactSchema.index(
     },
   },
 );
+// Team scope for the Contacts module (contactCardScope)
+contactSchema.index({ createdBy: 1 });
 module.exports = mongoose.model("Contact", contactSchema);
