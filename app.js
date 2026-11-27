@@ -44,6 +44,7 @@ const vendorTypeRoutes = require("./src/routes/contactCards/vendorTypeRoutes");
 const searchRoutes = require("./src/routes/searchRoutes/searchRoutes");
 const emailTemplateRoutes = require("./src/routes/Settings/emailTemplateRoutes");
 const scopedForceResetRoutes = require("./src/routes/security/forceResetRoutes");
+const fileAccessRoutes = require("./src/routes/fileAccess/fileAccessRoutes");
 const allowedOrigins = require("./src/config/corsOrigins");
 
 // const app = express();
@@ -63,7 +64,21 @@ app.use(express.json());
 // app.use("/uploads", express.static("uploads"));
 
 // Production
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+const {
+  countDirectUploadHit,
+  blockEnforcedUploads,
+  uploadsStaticHeaders,
+} = require("./src/utils/fileAccess");
+// Folder-only hit counter (static + S3 fallback), logged every 10 min
+app.use("/uploads", countDirectUploadHit);
+// FILE_ACCESS_ENFORCE_FOLDERS: never serve enforced folders directly (static + S3)
+app.use("/uploads", blockEnforcedUploads);
+app.use(
+  "/uploads",
+  express.static(path.join(__dirname, "uploads"), {
+    setHeaders: uploadsStaticHeaders, // nosniff, disposition, CSP sandbox
+  }),
+);
 // S3 mode: anything not on local disk → 302 to a short-lived signed S3 URL
 const { s3UploadsRedirect } = require("./src/utils/storageService");
 if (s3UploadsRedirect) app.use("/uploads", s3UploadsRedirect);
@@ -119,6 +134,7 @@ app.use("/api/vendor-types", vendorTypeRoutes);
 app.use("/api/search", searchRoutes);
 app.use("/api/email-templates", emailTemplateRoutes);
 app.use("/api/security/force-reset", scopedForceResetRoutes);
+app.use("/api/files", fileAccessRoutes);
 
 app.use(errorHandler);
 

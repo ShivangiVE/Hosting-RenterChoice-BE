@@ -232,6 +232,9 @@ workOrderSchema.index(
   { unit: 1, status: 1, createdAt: -1 },
   { partialFilterExpression: { unit: { $type: "objectId" } } },
 );
+// File access: stored URL → record (utils/fileAccess)
+workOrderSchema.index({ "attachments.url": 1 });
+workOrderSchema.index({ fileUrl: 1 }, { sparse: true });
 
 workOrderSchema.pre("save", function (next) {
   if (this.status === "closed" && !this.invoiceUploaded) {

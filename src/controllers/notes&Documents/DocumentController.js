@@ -38,6 +38,7 @@ const {
   ensureRepairEntityAccess,
   canAccessLinkedRecord,
 } = require("../../utils/repairScope");
+const { toKey: toFileKey, signFileUrl } = require("../../utils/fileAccess");
 
 const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
 const isInternalUser = (user) => !EXTERNAL_ROLES.includes(user.role);
@@ -1142,7 +1143,17 @@ exports.getDocumentViewUrl = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
-    const url = await getFileViewUrl(document.fileUrl);
+    // Short-lived signed link (local: /api/files/raw, S3: presigned with
+    // type + disposition). A legacy full S3 URL keeps the old signer.
+    const key = toFileKey(document.fileUrl);
+    const url = key
+      ? (
+          await signFileUrl(key, {
+            name: document.fileName,
+            mimeType: document.mimeType,
+          })
+        ).url
+      : await getFileViewUrl(document.fileUrl);
 
     return sendSuccess(res, "Document view URL generated", {
       url,
@@ -1205,6 +1216,7 @@ exports.downloadDocument = async (req, res) => {
       "Content-Disposition",
       `attachment; filename="${encodeURIComponent(document.fileName)}"`,
     );
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Transfer-Encoding", "binary");
     res.setHeader("Accept-Ranges", "bytes");
 

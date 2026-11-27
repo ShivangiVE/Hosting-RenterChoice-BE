@@ -177,5 +177,8 @@ serviceAgreementSchema.index(
   { unit: 1, status: 1, createdAt: -1 },
   { partialFilterExpression: { unit: { $type: "objectId" } } },
 );
+// File access: stored URL → record (utils/fileAccess)
+serviceAgreementSchema.index({ "attachments.url": 1 });
+serviceAgreementSchema.index({ fileUrl: 1 }, { sparse: true });
 
 module.exports = mongoose.model("ServiceAgreement", serviceAgreementSchema);

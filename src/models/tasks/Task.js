@@ -61,5 +61,6 @@ const taskSchema = new mongoose.Schema(
 );
 
 taskSchema.index({ assignedTo: 1, createdAt: -1 });
+taskSchema.index({ "attachments.fileUrl": 1 }); // file access: stored URL → record
 
 module.exports = mongoose.model("Task", taskSchema);
