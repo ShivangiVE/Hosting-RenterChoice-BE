@@ -40,7 +40,10 @@ const {
   resolveNotificationsForEntity,
 } = require("../../services/notificationService");
 const { validateFutureOrTodayDate } = require("../../utils/dateValidator");
-const { assertVendorAccepted } = require("../../utils/vendorGuards");
+const {
+  assertVendorAccepted,
+  withVendorAttachmentAccess,
+} = require("../../utils/vendorGuards");
 const resolveTeamUserIds = require("../../utils/resolveTeamUserIds");
 const {
   scheduleReminder,
@@ -679,8 +682,9 @@ exports.getVendorWorkOrders = async (req, res) => {
       $or: [
         { vendor: vendorId },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "pending",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "pending" },
+          },
         }, // company invite awaiting my response
       ],
     };
@@ -920,7 +924,11 @@ exports.getVendorWorkOrders = async (req, res) => {
         wo.status === "open" && !["Completed", "Declined"].includes(dyn);
 
       return {
-        ...applyUnitKeyAccess(wo.toObject()),
+        ...withVendorAttachmentAccess(
+          req.user,
+          applyUnitKeyAccess(wo.toObject()),
+          "workOrder",
+        ),
         canEditStatus: canEdit,
       };
     });
@@ -1075,11 +1083,13 @@ exports.getVendorEntities = async (req, res) => {
     }
 
     const formatted = populated.map((entity) => {
-      if (entity.entityType !== "WorkOrder") return entity;
+      if (entity.entityType !== "WorkOrder") {
+        return withVendorAttachmentAccess(req.user, entity, "serviceAgreement");
+      }
       const dyn = entity.dynamicStatus?.name || "";
       const canEditStatus =
         entity.status === "open" && !["Completed", "Declined"].includes(dyn);
-      return { ...applyUnitKeyAccess(entity), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
+      return { ...withVendorAttachmentAccess(req.user, applyUnitKeyAccess(entity), "workOrder"), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
     });
 
     return sendSuccess(res, "Vendor entities fetched", {
@@ -1280,7 +1290,11 @@ exports.getWorkOrder = async (req, res) => {
     }
     const woObj =
       req.user.role === "Vendor"
-        ? applyUnitKeyAccess(workOrder.toObject())
+        ? withVendorAttachmentAccess(
+            req.user,
+            applyUnitKeyAccess(workOrder.toObject()),
+            "workOrder",
+          )
         : workOrder.toObject();
     const assignedToDisplay =
       woObj.assignedTo?.preferredName ||
@@ -1569,7 +1583,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
         ["WORK_ORDER_ASSIGNED", "WORK_ORDER_ACCEPT_DECLINE_REMINDER"],
         { userId: vendorId },
       );
-      return sendSuccess(res, "Work order accepted", { workOrder: wo });
+      return sendSuccess(res, "Work order accepted", {
+        workOrder: withVendorAttachmentAccess(req.user, wo, "workOrder"),
+      });
     }
 
     // ── Company pool path ───────────────────────────────────────────
@@ -1596,8 +1612,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
       {
         _id: id,
         vendor: null,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -1665,7 +1682,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
     await resolveAcceptDeclineReminder(claimed._id, vendorId);
     await scheduleTenantContactReminder(claimed);
 
-    return sendSuccess(res, "Work order accepted", { workOrder: claimed });
+    return sendSuccess(res, "Work order accepted", {
+      workOrder: withVendorAttachmentAccess(req.user, claimed, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to accept work order", 500);
   }
@@ -1707,7 +1726,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
         ["WORK_ORDER_ASSIGNED", "WORK_ORDER_ACCEPT_DECLINE_REMINDER"],
         { userId: vendorId },
       );
-      return sendSuccess(res, "Work order declined", { workOrder: wo });
+      return sendSuccess(res, "Work order declined", {
+        workOrder: withVendorAttachmentAccess(req.user, wo, "workOrder"),
+      });
     }
 
     // ── Company pool path ───────────────────────────────────────────
@@ -1731,8 +1752,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
     const updated = await WorkOrder.findOneAndUpdate(
       {
         _id: id,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -1742,6 +1764,15 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       },
       { new: true },
     );
+
+    // Own entry answered, superseded or expired in the meantime
+    if (!updated) {
+      return sendError(
+        res,
+        "You have already responded to this work order",
+        400,
+      );
+    }
 
     // Only escalate to overall "declined" if EVERY invited vendor has declined
     const allDeclined = updated.vendorResponses.every(
@@ -1771,7 +1802,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       { userId: vendorId },
     );
 
-    return sendSuccess(res, "Work order declined", { workOrder: updated });
+    return sendSuccess(res, "Work order declined", {
+      workOrder: withVendorAttachmentAccess(req.user, updated, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to decline work order", 500);
   }
@@ -1867,7 +1900,9 @@ exports.vendorUpdateWorkOrder = async (req, res) => {
       "name description",
     );
 
-    return sendSuccess(res, "Work order updated", { workOrder: updated });
+    return sendSuccess(res, "Work order updated", {
+      workOrder: withVendorAttachmentAccess(req.user, updated, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to update work order", 500);
   }
@@ -2106,7 +2141,9 @@ exports.vendorRequestDueDateExtension = async (req, res) => {
       entityId: workOrder._id,
     }).catch(console.error);
 
-    return sendSuccess(res, "Due date extension requested", { workOrder });
+    return sendSuccess(res, "Due date extension requested", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message, 500);
   }
@@ -2451,7 +2488,9 @@ exports.markWorkOrderCompleted = async (req, res) => {
       await scheduleKeyReturnReminder(workOrder);
     }
 
-    return sendSuccess(res, "Work order marked as completed", { workOrder });
+    return sendSuccess(res, "Work order marked as completed", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to complete work order", 500);
   }
@@ -2544,7 +2583,9 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       "INVOICE_UPLOAD_PENDING",
     );
 
-    return sendSuccess(res, "Invoice uploaded successfully", { workOrder });
+    return sendSuccess(res, "Invoice uploaded successfully", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to upload invoice", 500);
   }
@@ -2592,7 +2633,9 @@ exports.vendorConfirmKeyReturn = async (req, res) => {
   // ── REMINDER ENGINE: stop key return reminders — action is done ───────
   await resolveNotificationsForEntity(workOrder._id, "KEY_RETURN_PENDING");
 
-  return sendSuccess(res, "Key return confirmed", { workOrder });
+  return sendSuccess(res, "Key return confirmed", {
+    workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+  });
 };
 
 exports.vendorBulkConfirmKeyReturn = async (req, res) => {
@@ -3007,7 +3050,7 @@ exports.closeWorkOrder = async (req, res) => {
     res.json({
       success: true,
       message: "Work order closed successfully",
-      data: workOrder,
+      data: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (error) {
     console.error("Error closing work order:", error);
@@ -4327,7 +4370,13 @@ exports.getServiceAgreementById = async (req, res) => {
 
     return sendSuccess(res, "Service agreement fetched successfully", {
       serviceAgreement: {
-        ...withNormalizedAttachments(serviceAgreement.toObject()),
+        ...withNormalizedAttachments(
+          withVendorAttachmentAccess(
+            req.user,
+            serviceAgreement.toObject(),
+            "serviceAgreement",
+          ),
+        ),
         categoryName,
         categoryId,
       },
@@ -4501,7 +4550,11 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
         },
       );
       return sendSuccess(res, "Service agreement accepted", {
-        serviceAgreement: sa,
+        serviceAgreement: withVendorAttachmentAccess(
+          req.user,
+          sa,
+          "serviceAgreement",
+        ),
       });
     }
 
@@ -4527,8 +4580,9 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
       {
         _id: id,
         vendor: null,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -4591,7 +4645,11 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
     );
 
     return sendSuccess(res, "Service agreement accepted", {
-      serviceAgreement: claimed,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        claimed,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(
@@ -4634,7 +4692,11 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
         },
       );
       return sendSuccess(res, "Service agreement declined", {
-        serviceAgreement: sa,
+        serviceAgreement: withVendorAttachmentAccess(
+          req.user,
+          sa,
+          "serviceAgreement",
+        ),
       });
     }
 
@@ -4658,8 +4720,9 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     const updated = await ServiceAgreement.findOneAndUpdate(
       {
         _id: id,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -4669,6 +4732,15 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
       },
       { new: true },
     );
+
+    // Own entry answered or superseded in the meantime
+    if (!updated) {
+      return sendError(
+        res,
+        "You have already responded to this service agreement",
+        400,
+      );
+    }
 
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
@@ -4695,7 +4767,11 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     );
 
     return sendSuccess(res, "Service agreement declined", {
-      serviceAgreement: updated,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        updated,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(
@@ -4737,8 +4813,9 @@ exports.getVendorServiceAgreements = async (req, res) => {
       $or: [
         { vendor: vendorId },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "pending",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "pending" },
+          },
         },
       ],
     };
@@ -4853,7 +4930,9 @@ exports.getVendorServiceAgreements = async (req, res) => {
     }
 
     return sendSuccess(res, "Vendor service agreements fetched", {
-      serviceAgreements,
+      serviceAgreements: serviceAgreements.map((sa) =>
+        withVendorAttachmentAccess(req.user, sa, "serviceAgreement"),
+      ),
       pagination: { current: page, pages: Math.ceil(total / limit), total },
     });
   } catch (err) {

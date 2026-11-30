@@ -36,13 +36,14 @@ const FILE_ACCESS_ENFORCEABLE_FOLDERS = Object.freeze([
   "Repair/todos",
 ]);
 
-const FILE_ACCESS_ENFORCE_FOLDERS = [];
+
+// const FILE_ACCESS_ENFORCE_FOLDERS = [];
 
 // Uncomment when mobile app changes are deployed and we want to enforce per-record access for these folders.
-// const FILE_ACCESS_ENFORCE_FOLDERS = [
-//   "Repair/invoices", "Repair/tasks", "Repair/todos",
-//   "documents", "Repair/workOrders", "Repair/serviceAgreements",
-// ];
+const FILE_ACCESS_ENFORCE_FOLDERS = [
+  "Repair/invoices", "Repair/tasks", "Repair/todos",
+  "documents", "Repair/workOrders", "Repair/serviceAgreements",
+];
 
 const ignoredFolders = FILE_ACCESS_ENFORCE_FOLDERS.filter(
   (f) => !FILE_ACCESS_ENFORCEABLE_FOLDERS.includes(f),

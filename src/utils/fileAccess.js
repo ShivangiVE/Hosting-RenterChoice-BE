@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const mongoose = require("mongoose");
 
 const WorkOrder = require("../models/WorkOrder");
 const ServiceAgreement = require("../models/ServiceAgreement");
@@ -13,13 +14,18 @@ const {
   canAccessLinkedRecord,
 } = require("./repairScope");
 const { findTaskInScope, findTodoInScope } = require("./taskScope");
-const { assertVendorCanAccessDocument } = require("./vendorGuards");
+const {
+  assertVendorCanAccessDocument,
+  vendorCanViewAttachments,
+} = require("./vendorGuards");
 const { ownerCanAccessDocument } = require("./ownerDocumentScope");
 const {
   TEAM_ROLES,
   ACCOUNTS_ROLES,
+  BROKERAGE_ROLES,
   WORK_ORDER_AND_VENDOR_ROLES,
 } = require("../constants/roles");
+const { brokerageParentScopes } = require("./invoiceBrokerageScope");
 const {
   isS3,
   SIGNED_TTL,
@@ -88,11 +94,34 @@ const MAX_RECORDS = 25; // per model, per lookup
 const idStr = (v) => String(v && v._id ? v._id : v);
 const sameUser = (a, user) => a != null && idStr(a) === String(user._id);
 
-/** Invoice rule: vendor → own invoice; accounts roles → parent WO / SA in scope */
+/** Brokerage roles: parent WO / SA must belong to their own brokerage */
+const invoiceInBrokerage = async (user, invoice) => {
+  const scopes = await brokerageParentScopes(user);
+  if (!scopes) return false;
+  if (invoice.workOrder) {
+    const id = idStr(invoice.workOrder);
+    if (!mongoose.isValidObjectId(id)) return false;
+    return Boolean(await WorkOrder.exists({ _id: id, ...scopes.wo }));
+  }
+  if (invoice.serviceAgreement) {
+    const id = idStr(invoice.serviceAgreement);
+    if (!mongoose.isValidObjectId(id)) return false;
+    return Boolean(await ServiceAgreement.exists({ _id: id, ...scopes.sa }));
+  }
+  return false;
+};
+
+/**
+ * Invoice rule: vendor → own invoice; brokerage roles → parent WO / SA in
+ * their brokerage; other accounts roles → parent WO / SA in team scope
+ */
 const canAccessInvoice = async (req, invoice) => {
   const { user } = req;
   if (user.role === "Vendor") return sameUser(invoice.vendor, user);
   if (!ACCOUNTS_ROLES.includes(user.role)) return false;
+  if (BROKERAGE_ROLES.includes(user.role)) {
+    return invoiceInBrokerage(user, invoice);
+  }
   if (invoice.workOrder) {
     return canAccessRepairEntity(req, "workOrder", idStr(invoice.workOrder));
   }
@@ -142,7 +171,9 @@ const RECORD_TYPES = {
       WorkOrder.find({
         $or: [{ "attachments.url": { $in: urls } }, { fileUrl: { $in: urls } }],
       })
-        .select("_id source createdBy attachments")
+        .select(
+          "_id source createdBy attachments workOrderType vendor vendorResponse vendorResponses",
+        )
         .limit(MAX_RECORDS)
         .lean(),
     check: async (req, wo) => {
@@ -150,6 +181,9 @@ const RECORD_TYPES = {
       // Owner: own requests only (owner portal rule)
       if (user.role === "Owner") {
         return wo.source === "owner" && sameUser(wo.createdBy, user);
+      }
+      if (user.role === "Vendor") {
+        return vendorCanViewAttachments(user, wo, "workOrder");
       }
       if (!WORK_ORDER_AND_VENDOR_ROLES.includes(user.role)) return false;
       return canAccessRepairEntity(req, "workOrder", idStr(wo._id));
@@ -162,10 +196,13 @@ const RECORD_TYPES = {
       ServiceAgreement.find({
         $or: [{ "attachments.url": { $in: urls } }, { fileUrl: { $in: urls } }],
       })
-        .select("_id attachments")
+        .select("_id attachments vendor vendorResponse vendorResponses")
         .limit(MAX_RECORDS)
         .lean(),
     check: async (req, sa) => {
+      if (req.user.role === "Vendor") {
+        return vendorCanViewAttachments(req.user, sa, "serviceAgreement");
+      }
       if (!WORK_ORDER_AND_VENDOR_ROLES.includes(req.user.role)) return false;
       return canAccessRepairEntity(req, "serviceAgreement", idStr(sa._id));
     },
@@ -358,9 +395,12 @@ const rfc5987 = (value) =>
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
-/** inline (images / pdf / video, decided by the key's extension) or attachment; RFC 5987 filename */
-const dispositionFor = (key, name) => {
-  const type = isInlineName(key) ? "inline" : "attachment";
+/**
+ * inline (images / pdf / video, decided by the key's extension) or attachment
+ * (always, when `download`); RFC 5987 filename
+ */
+const dispositionFor = (key, name, download = false) => {
+  const type = !download && isInlineName(key) ? "inline" : "attachment";
   const filename = displayName(key, name);
   const ascii = filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
   return `${type}; filename="${ascii}"; filename*=UTF-8''${rfc5987(filename)}`;
@@ -369,10 +409,10 @@ const dispositionFor = (key, name) => {
 const isPdfName = (name) => extOf(name) === "pdf";
 
 /** Headers for /api/files/raw */
-const setSignedFileHeaders = (res, key, { name, mimeType } = {}) => {
+const setSignedFileHeaders = (res, key, { name, mimeType, download } = {}) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Content-Type", contentTypeFor(key, mimeType));
-  res.setHeader("Content-Disposition", dispositionFor(key, name));
+  res.setHeader("Content-Disposition", dispositionFor(key, name, download));
   // Chrome / Edge refuse to render a sandboxed PDF in their viewer
   if (!isPdfName(key)) res.setHeader("Content-Security-Policy", "sandbox");
   res.setHeader("Cache-Control", "private, max-age=300");
@@ -505,17 +545,18 @@ const getSigningSecret = () => {
   return cachedSecret;
 };
 
-const hmac = (key, exp) =>
+// The download flag is part of the signature (plain links sign as before)
+const hmac = (key, exp, download = false) =>
   crypto
     .createHmac("sha256", getSigningSecret())
-    .update(`${key}|${exp}`)
+    .update(download ? `${key}|${exp}|download` : `${key}|${exp}`)
     .digest("base64url");
 
 /**
  * Check a local signed link. → { ok: true, key } | { ok: false, reason }
  * (reason is for tests only — callers answer 404 without detail)
  */
-const verifyLocalSignature = (k, e, s, nowMs = Date.now()) => {
+const verifyLocalSignature = (k, e, s, nowMs = Date.now(), download = false) => {
   const key = toKey(k);
   if (!key) return { ok: false, reason: "bad_key" };
   if (typeof e !== "string" || !/^\d{1,12}$/.test(e)) {
@@ -527,7 +568,7 @@ const verifyLocalSignature = (k, e, s, nowMs = Date.now()) => {
   if (exp - now > SIGNED_TTL + 60) return { ok: false, reason: "bad_expiry" };
   if (typeof s !== "string" || !s) return { ok: false, reason: "bad_signature" };
 
-  const expected = Buffer.from(hmac(key, exp));
+  const expected = Buffer.from(hmac(key, exp, download));
   const given = Buffer.from(s);
   if (
     given.length !== expected.length ||
@@ -553,9 +594,14 @@ const serverBaseUrl = () => {
 };
 
 /** Local raw link (absolute — some callers open it as-is) */
-const signLocalUrl = (key, nowMs = Date.now()) => {
+const signLocalUrl = (key, nowMs = Date.now(), download = false) => {
   const exp = Math.floor(nowMs / 1000) + SIGNED_TTL;
-  const query = new URLSearchParams({ k: key, e: String(exp), s: hmac(key, exp) });
+  const query = new URLSearchParams({
+    k: key,
+    e: String(exp),
+    s: hmac(key, exp, download),
+    ...(download && { d: "1" }),
+  });
   return {
     url: `${serverBaseUrl()}/api/files/raw?${query.toString()}`,
     expiresAt: new Date(exp * 1000).toISOString(),
@@ -567,14 +613,19 @@ const signLocalUrl = (key, nowMs = Date.now()) => {
  * S3: presigned GET with type / disposition overrides; a file still on local
  * disk (served before the S3 fallback today) gets a local raw link instead.
  * Local: /api/files/raw?k=&e=&s= (HMAC-SHA256 over key|exp).
+ * `download`: the link is served as an attachment (local links add d=1).
  */
-const signFileUrl = async (key, { name, mimeType } = {}) => {
+const signFileUrl = async (
+  key,
+  { name, mimeType } = {},
+  { download = false } = {},
+) => {
   if (isS3) {
     const localPath = localPathFor(key);
     if (!localPath || !fs.existsSync(localPath)) {
       const url = await presignGetWithHeaders(key, {
         contentType: contentTypeFor(key, mimeType),
-        disposition: dispositionFor(key, name),
+        disposition: dispositionFor(key, name, download),
         cacheControl: "private, max-age=300",
       });
       return {
@@ -583,7 +634,7 @@ const signFileUrl = async (key, { name, mimeType } = {}) => {
       };
     }
   }
-  return signLocalUrl(key);
+  return signLocalUrl(key, Date.now(), download);
 };
 
 module.exports = {

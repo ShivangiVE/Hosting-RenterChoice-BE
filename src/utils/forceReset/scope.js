@@ -262,4 +262,6 @@ module.exports = {
   resolveScopedForceResetScope,
   resolveActorOrg,
   isPendingInvite,
+  // Reused by the brokerage-wide invoice scope (utils/invoiceBrokerageScope.js)
+  brokerageMemberCondition,
 };

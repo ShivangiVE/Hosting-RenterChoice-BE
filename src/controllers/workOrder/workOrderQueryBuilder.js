@@ -230,8 +230,9 @@ const buildVendorWorkOrderMatch = async (vendorId, query) => {
     $or: [
       { vendor: vendorId },
       {
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
     ],
   };
@@ -267,8 +268,9 @@ const buildVendorWorkOrderMatch = async (vendorId, query) => {
       match.$or = [
         { vendor: vendorId, vendorResponse: "declined" },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "declined",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "declined" },
+          },
         },
       ];
     }
@@ -367,8 +369,9 @@ const buildVendorServiceAgreementMatch = async (vendorId, query) => {
     $or: [
       { vendor: vendorId },
       {
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
     ],
   };
@@ -388,8 +391,9 @@ const buildVendorServiceAgreementMatch = async (vendorId, query) => {
       match.$or = [
         { vendor: vendorId, vendorResponse: "declined" },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "declined",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "declined" },
+          },
         },
       ];
     }
