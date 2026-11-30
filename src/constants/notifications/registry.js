@@ -5,6 +5,7 @@ const modules = [
   require("./ownerRequest"),
   require("./paymentInfo"),
   require("./security"),
+  require("./fileScan"),
 ];
 
 const NOTIFICATION_TYPES = {};

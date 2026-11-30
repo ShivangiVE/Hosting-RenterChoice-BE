@@ -67,12 +67,16 @@ app.use(express.json());
 const {
   countDirectUploadHit,
   blockEnforcedUploads,
+  keyOfUploadsPath,
   uploadsStaticHeaders,
 } = require("./src/utils/fileAccess");
 // Folder-only hit counter (static + S3 fallback), logged every 10 min
 app.use("/uploads", countDirectUploadHit);
 // FILE_ACCESS_ENFORCE_FOLDERS: never serve enforced folders directly (static + S3)
 app.use("/uploads", blockEnforcedUploads);
+// Virus scan (static + S3 fallback); log-only until MALWARE_SCAN_ENFORCE
+const { scanUploads } = require("./src/utils/malwareScan");
+app.use("/uploads", scanUploads(keyOfUploadsPath));
 app.use(
   "/uploads",
   express.static(path.join(__dirname, "uploads"), {

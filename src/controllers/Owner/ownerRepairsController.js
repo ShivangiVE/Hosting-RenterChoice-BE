@@ -498,6 +498,7 @@ exports.getOwnerRepairFormOptions = async (req, res) => {
 
 // Owner: create a Work Order that waits for Internal Team approval
 exports.createOwnerWorkOrder = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const building = String(req.body?.building || "");
     if (!mongoose.isValidObjectId(building)) {
@@ -575,7 +576,11 @@ exports.createOwnerWorkOrder = async (req, res) => {
         // Upload only once the request is known to be valid
         afterValidate: async (doc) => {
           if (req.file) {
-            const url = await uploadFile(req.file, "uploads/Repair/workOrders");
+            const url = await uploadFile(req.file, "uploads/Repair/workOrders", {
+              uploadedBy: req.user._id,
+              actorId: req.impersonatedBy || req.user._id,
+            });
+            unsavedUrl = url;
             // Single file → attachments[0]; fileUrl mirrors it
             doc.attachments = [buildAttachment(req.file, url, req.user._id)];
             syncFileUrl(doc);
@@ -583,6 +588,8 @@ exports.createOwnerWorkOrder = async (req, res) => {
         },
       },
     );
+
+    unsavedUrl = null;
 
     // Alert the Internal Team of the team that manages this building
     notifyOwnerRequestReviewers(workOrder).catch((e) =>
@@ -603,6 +610,7 @@ exports.createOwnerWorkOrder = async (req, res) => {
     );
   } catch (err) {
     discardUpload(req);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no request
     if (err.name === "ValidationError") {
       return sendError(
         res,
@@ -645,7 +653,10 @@ exports.updateOwnerWorkOrder = async (req, res) => {
     }
 
     if (req.file) {
-      newFileUrl = await uploadFile(req.file, "uploads/Repair/workOrders");
+      newFileUrl = await uploadFile(req.file, "uploads/Repair/workOrders", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
     }
 
     const $set = { category: input.category, description: input.description };

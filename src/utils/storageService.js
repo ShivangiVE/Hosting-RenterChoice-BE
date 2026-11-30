@@ -1,6 +1,8 @@
 const fs = require("fs");
 const path = require("path");
 const { PassThrough } = require("stream");
+const { recordUpload, forgetFile } = require("./malwareScan");
+const { removeTempFile } = require("./uploadTemp");
 
 let S3, presign, s3;
 const isS3 = process.env.USE_S3 === "true";
@@ -73,16 +75,58 @@ const presignGetWithHeaders = (key, { contentType, disposition, cacheControl } =
     { expiresIn: SIGNED_TTL },
   );
 
+// rename() can't do it: other disk (EXDEV), or the file is briefly locked on
+// Windows (antivirus) → copy instead
+const COPY_INSTEAD = new Set(["EXDEV", "EPERM", "EACCES", "EBUSY"]);
+
+/** Local mode: temp file → uploads/<folder>/<name> */
+const moveToUploads = async (tempPath, key) => {
+  const target = path.resolve(__dirname, "../..", key);
+  if (path.resolve(tempPath) === target) return;
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  try {
+    await fs.promises.rename(tempPath, target);
+  } catch (err) {
+    if (!COPY_INSTEAD.has(err.code)) throw err;
+    try {
+      await fs.promises.copyFile(tempPath, target);
+    } catch (copyErr) {
+      await fs.promises.unlink(target).catch(() => {});
+      throw copyErr;
+    }
+    await removeTempFile(tempPath);
+  }
+};
+
 /**
- * Upload file to S3 or keep locally
+ * Upload file to S3 or move it to its local folder
  * @param {object} file - Multer file object
  * @param {string} targetFolder - Folder path in S3 or local directory (e.g. 'uploads/advertising/images')
+ * @param {object} [options]
+ * @param {ObjectId} [options.uploadedBy] - User the upload belongs to
+ * @param {ObjectId} [options.actorId] - The real person on Login As
+ *   (both only for the virus scan's "file removed" alert)
  * @returns {string} - The file URL (S3 URL or local path)
  */
-const uploadFile = async (file, targetFolder = "uploads") => {
+const uploadFile = async (
+  file,
+  targetFolder = "uploads",
+  { uploadedBy, actorId } = {},
+) => {
+  const key = `${targetFolder}/${file.filename}`;
+
+  // Virus scan: the row must exist before the file is stored
+  try {
+    await recordUpload(key, { size: file.size, uploadedBy, actorId });
+  } catch (err) {
+    console.error("File scan row could not be written:", err.message);
+    await removeTempFile(file.path);
+    throw err;
+  }
+
   try {
     if (isS3 && s3) {
-      const s3Key = `${targetFolder}/${file.filename}`;
+      const s3Key = key;
 
       await s3.send(
         new S3.PutObjectCommand({
@@ -101,11 +145,14 @@ const uploadFile = async (file, targetFolder = "uploads") => {
       // Same "/uploads/..." path as local mode, so DB references never change
       return `/${s3Key}`;
     } else {
-      // Local path handling
+      // Local: out of the private temp folder
+      if (file.path) await moveToUploads(file.path, key);
       return `/${targetFolder}/${file.filename}`;
     }
   } catch (err) {
     console.error(" Error uploading file:", err);
+    await forgetFile(key); // not stored → no scan row
+    await removeTempFile(file.path);
     throw err;
   }
 };
@@ -148,9 +195,43 @@ const deleteFile = async (fileUrl) => {
         console.warn("File not found for deletion:", filePath);
       }
     }
+    await forgetFile(toKey(fileUrl));
   } catch (err) {
     console.error("Error deleting file:", err);
   }
+};
+
+/**
+ * Same as deleteFile, but reports the outcome: true when the file is gone
+ * (an already missing file counts), false when the delete failed. Never throws.
+ */
+const deleteFileStrict = async (fileUrl) => {
+  if (!fileUrl) return false;
+
+  try {
+    if (isS3 && s3) {
+      const s3Key = toKey(fileUrl);
+      if (!s3Key) return false;
+      await s3.send(new S3.DeleteObjectCommand({ Bucket: BUCKET, Key: s3Key }));
+    } else {
+      await fs.promises.unlink(getLocalPath(fileUrl)).catch((err) => {
+        if (err.code !== "ENOENT") throw err; // already gone is fine
+      });
+    }
+    await forgetFile(toKey(fileUrl));
+    return true;
+  } catch (err) {
+    console.error("Strict file delete failed:", err.code || err.name);
+    return false;
+  }
+};
+
+/** S3 only: an object's tags (virus-scan result). */
+const getObjectTags = async (key) => {
+  const { TagSet } = await s3.send(
+    new S3.GetObjectTaggingCommand({ Bucket: BUCKET, Key: key }),
+  );
+  return TagSet || [];
 };
 
 /**
@@ -260,6 +341,7 @@ const s3UploadsRedirect = isS3
 module.exports = {
   uploadFile,
   deleteFile,
+  deleteFileStrict,
   fileExists,
   getFileStream,
   getFileViewUrl,
@@ -268,4 +350,7 @@ module.exports = {
   isS3,
   SIGNED_TTL,
   presignGetWithHeaders,
+  // virus scan
+  toStorageKey: toKey,
+  getObjectTags,
 };

@@ -1,29 +1,13 @@
 
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
-
-// Create upload directories
-const uploadDir = path.join(__dirname, "../../uploads/advertising");
-const imageDir = path.join(uploadDir, "images");
-const videoDir = path.join(uploadDir, "videos");
-
-[uploadDir, imageDir, videoDir].forEach((dir) => {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-});
+const { TEMP_DIR, tempUploader } = require("../utils/uploadTemp");
+const { ATTACHMENT_MESSAGES } = require("../utils/repairAttachments");
+const { isAllowedAdvertisingFile } = require("../utils/advertisingMedia");
 
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    // Determine destination based on file type
-    if (file.mimetype.startsWith("image/")) {
-      cb(null, imageDir);
-    } else if (file.mimetype.startsWith("video/")) {
-      cb(null, videoDir);
-    } else {
-      cb(new Error("Invalid file type"), null);
-    }
+    cb(null, TEMP_DIR);
   },
   filename: function (req, file, cb) {
     const uniqueName =
@@ -43,26 +27,21 @@ const fileFilter = (req, file, cb) => {
     "image/png",
     "image/gif",
     "image/webp",
-    "image/bmp",
-    "image/svg+xml",
     // Videos
     "video/mp4",
-    "video/mpeg",
-    "video/ogg",
     "video/webm",
     "video/quicktime",
-    "video/x-msvideo",
-    "video/3gpp",
-    "video/3gpp2",
   ];
 
-  if (allowedTypes.includes(file.mimetype)) {
+  if (allowedTypes.includes(file.mimetype) && isAllowedAdvertisingFile(file)) {
     cb(null, true);
   } else {
     cb(
-      new Error(
-        "Invalid file type. Allowed: images (JPEG, PNG, GIF, WebP, BMP, SVG) and videos (MP4, MPEG, OGG, WebM, MOV, AVI, 3GPP)."
-      ),
+      // Same 400 as the WO / SA attachment uploads (errorHandler)
+      Object.assign(new Error(ATTACHMENT_MESSAGES.INVALID_TYPE), {
+        code: "INVALID_FILE_TYPE",
+        repairAttachments: true,
+      }),
       false
     );
   }
@@ -77,4 +56,4 @@ const advertisingUpload = multer({
   },
 });
 
-module.exports = advertisingUpload;
+module.exports = tempUploader(advertisingUpload);

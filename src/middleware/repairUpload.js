@@ -1,6 +1,7 @@
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
+const { uniquePrefix } = require("../utils/storedFileName");
+const { TEMP_DIR, withTempCleanup } = require("../utils/uploadTemp");
 const {
   MAX_ATTACHMENTS,
   MAX_VIDEO_BYTES,
@@ -14,26 +15,17 @@ const sanitizeFilename = (originalname) => {
   return base.replace(/[^a-zA-Z0-9.\-_]/g, "_");
 };
 
-// Utility function to create storage for a given folder
-const createStorage = (folderName) => {
-  const uploadDir = path.join(__dirname, `../../uploads/Repair/${folderName}`);
-
-  // Ensure the folder exists
-  if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-  }
-
-  return multer.diskStorage({
-    destination: function (req, file, cb) {
-      cb(null, uploadDir);
-    },
-    filename: function (req, file, cb) {
-      const safeName = sanitizeFilename(file.originalname);
-      const uniqueName = `${Date.now()}-${safeName}`;
-      cb(null, uniqueName);
-    },
-  });
-};
+// Private temp folder; storageService.uploadFile moves the file to its folder
+const storage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    cb(null, TEMP_DIR);
+  },
+  filename: function (req, file, cb) {
+    const safeName = sanitizeFilename(file.originalname);
+    const uniqueName = `${uniquePrefix()}-${safeName}`;
+    cb(null, uniqueName);
+  },
+});
 
 // Error message the global errorHandler maps to a 400
 const REPAIR_INVALID_TYPE_MESSAGE =
@@ -43,11 +35,13 @@ const REPAIR_INVALID_TYPE_MESSAGE =
 // limits (maxSizeMB, maxFiles) so errorHandler can return a clear 400.
 // `extra` is added to the tag as well (e.g. { repairAttachments: true }).
 const withLimitInfo = (uploader, maxSizeMB, extra = {}) => {
-  const tag = (middleware, maxFiles) => (req, res, next) =>
-    middleware(req, res, (err) => {
-      if (err) Object.assign(err, { maxSizeMB, maxFiles, ...extra });
-      next(err);
-    });
+  const tag = (middleware, maxFiles) =>
+    withTempCleanup((req, res, next) =>
+      middleware(req, res, (err) => {
+        if (err) Object.assign(err, { maxSizeMB, maxFiles, ...extra });
+        next(err);
+      }),
+    );
 
   return {
     single: (field) => tag(uploader.single(field), 1),
@@ -104,7 +98,7 @@ const invoiceFileFilter = (req, file, cb) => {
 // Create different uploaders
 const workOrderUpload = withLimitInfo(
   multer({
-    storage: createStorage("workOrders"),
+    storage,
     fileFilter,
     limits: { fileSize: 20 * 1024 * 1024 }, // 20MB max
   }),
@@ -114,7 +108,7 @@ const workOrderUpload = withLimitInfo(
 // Service Agreement Uploads
 const serviceAgreementUpload = withLimitInfo(
   multer({
-    storage: createStorage("serviceAgreements"),
+    storage,
     fileFilter,
     limits: { fileSize: 20 * 1024 * 1024 },
   }),
@@ -124,7 +118,7 @@ const serviceAgreementUpload = withLimitInfo(
 // Invoice Uploads (vendor invoice drafts + upload-later flow)
 const invoiceUpload = withLimitInfo(
   multer({
-    storage: createStorage("invoices"),
+    storage,
     fileFilter: invoiceFileFilter,
     limits: { fileSize: 10 * 1024 * 1024 },
   }),
@@ -165,11 +159,11 @@ const ATTACHMENT_FIELDS = [
   { name: "file", maxCount: 1 },
 ];
 
-const createAttachmentUpload = (folderName) => [
+const createAttachmentUpload = () => [
   checkAttachmentContentLength,
   withLimitInfo(
     multer({
-      storage: createStorage(folderName),
+      storage,
       fileFilter: attachmentFileFilter,
       limits: { fileSize: MAX_VIDEO_BYTES, files: MAX_ATTACHMENTS },
     }),
@@ -178,20 +172,19 @@ const createAttachmentUpload = (folderName) => [
   ).fields(ATTACHMENT_FIELDS),
 ];
 
-// Same folders as workOrderUpload / serviceAgreementUpload
 const repairAttachmentUpload = {
-  workOrder: createAttachmentUpload("workOrders"),
-  serviceAgreement: createAttachmentUpload("serviceAgreements"),
+  workOrder: createAttachmentUpload(),
+  serviceAgreement: createAttachmentUpload(),
 };
 
 // ── Task / To-Do attachments (create + update) ───────────────────────────
 // Same checks as WO / SA, one multi-file field: `attachments`. Content checks
 // run in the controller (utils/taskAttachments).
-const createTaskAttachmentUpload = (folderName) => [
+const createTaskAttachmentUpload = () => [
   checkAttachmentContentLength,
   withLimitInfo(
     multer({
-      storage: createStorage(folderName),
+      storage,
       fileFilter: attachmentFileFilter,
       limits: { fileSize: MAX_VIDEO_BYTES, files: MAX_ATTACHMENTS },
     }),
@@ -201,8 +194,8 @@ const createTaskAttachmentUpload = (folderName) => [
 ];
 
 const taskAttachmentUpload = {
-  task: createTaskAttachmentUpload("tasks"),
-  todo: createTaskAttachmentUpload("todos"),
+  task: createTaskAttachmentUpload(),
+  todo: createTaskAttachmentUpload(),
 };
 
 module.exports = {

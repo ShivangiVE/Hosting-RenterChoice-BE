@@ -18,6 +18,7 @@ const AUDIT_ENTITY_TYPES = [
   "document",
   "task",
   "todo",
+  "file",
 ];
 
 // Every action the app logs
@@ -55,6 +56,7 @@ const AUDIT_ACTIONS = [
   "closed",
   "reopened",
   "uploaded",
+  "file_blocked",
 ];
 
 const auditSchema = new mongoose.Schema(

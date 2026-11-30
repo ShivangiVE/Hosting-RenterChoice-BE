@@ -6,3 +6,4 @@ backups/
 .env.example
 
 .claude/settings.local.json
+.upload-tmp/

@@ -94,7 +94,10 @@ const prepareTaskAttachmentUpdate = async (doc, req) => {
 const uploadNewFiles = async (req, folder) => {
   const uploaded = [];
   for (const file of getNewFiles(req)) {
-    const fileUrl = await uploadFile(file, folder);
+    const fileUrl = await uploadFile(file, folder, {
+      uploadedBy: req.user?._id,
+      actorId: req.impersonatedBy || req.user?._id,
+    });
     (req.repairStoredUploads ||= []).push(fileUrl);
     uploaded.push({
       fileName: decodeOriginalName(file.originalname) || path.basename(fileUrl),

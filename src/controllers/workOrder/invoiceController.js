@@ -17,6 +17,7 @@ const {
   logAccessDecision,
 } = require("../../utils/fileAccess");
 const { isEnforced } = require("../../config/featureFlags");
+const { scanGate, sendScanBlock } = require("../../utils/malwareScan");
 const { completeWorkOrder } = require("../../domain/workOrderState");
 const {
   resolveReminders,
@@ -92,7 +93,10 @@ exports.createInvoiceDraft = async (req, res) => {
       mimeType: req.file.mimetype,
     });
 
-    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices");
+    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     const invoice = await Invoice.create({
       workOrder: id,
@@ -165,7 +169,10 @@ exports.createServiceAgreementInvoiceDraft = async (req, res) => {
       mimeType: req.file.mimetype,
     });
 
-    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices");
+    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     const invoice = await Invoice.create({
       serviceAgreement: id,
@@ -423,6 +430,10 @@ exports.getInvoiceFileUrl = async (req, res) => {
       );
       if (enforced) return sendError(res, "Invoice not found", 404);
     }
+
+    // Virus scan (after the access check)
+    const gate = await scanGate(invoice.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
 
     // Short-lived signed link; a legacy full S3 URL keeps the old signer
     const key = toFileKey(invoice.fileUrl);

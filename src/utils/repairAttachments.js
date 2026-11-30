@@ -358,7 +358,10 @@ const prepareAttachmentUpdate = async (doc, req) => {
 const uploadAttachmentFiles = async (req, files, folder) => {
   const uploaded = [];
   for (const file of files) {
-    const url = await uploadFile(file, folder);
+    const url = await uploadFile(file, folder, {
+      uploadedBy: req.user?._id,
+      actorId: req.impersonatedBy || req.user?._id,
+    });
     (req.repairStoredUploads ||= []).push(url);
     uploaded.push(buildAttachment(file, url, req.user?._id));
   }
@@ -457,6 +460,7 @@ module.exports = {
   getAttachmentType,
   isAllowedAttachmentName,
   decodeOriginalName,
+  detectFileType,
   validateUploadedFiles,
   normalizeAttachments,
   materializeLegacy,

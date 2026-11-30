@@ -743,7 +743,10 @@ exports.uploadProfileImage = async (req, res) => {
     const previousImage = user.profileImage;
 
     // Upload new avatar first, so a failed upload keeps the old one
-    const imageUrl = await uploadFile(req.file, "uploads/avatars");
+    const imageUrl = await uploadFile(req.file, "uploads/avatars", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     user.profileImage = imageUrl;
     await user.save();

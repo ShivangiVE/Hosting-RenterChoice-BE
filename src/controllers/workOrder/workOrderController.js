@@ -2359,7 +2359,10 @@ exports.markWorkOrderCompleted = async (req, res) => {
         const file = req.files[i];
         const metadata = invoiceMeta[i] || {};
         const fileType = getFileType(file.mimetype);
-        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders");
+        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders", {
+          uploadedBy: req.user._id,
+          actorId: req.impersonatedBy || req.user._id,
+        });
 
         await Document.create({
           fileName: metadata.fileName || file.originalname,
@@ -2544,7 +2547,10 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       const metadata = invoiceMeta[i] || {};
 
       const fileType = getFileType(file.mimetype);
-      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices");
+      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
 
       await Document.create({
         fileName: metadata.fileName || file.originalname,

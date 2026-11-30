@@ -2,8 +2,10 @@ const path = require("path");
 const crypto = require("crypto");
 const fs = require("fs/promises");
 const sharp = require("sharp");
+const { TEMP_DIR, removeTempFile } = require("./uploadTemp");
 
 exports.processImageFile = async (file) => {
+  let processedFilePath;
   try {
     const targetWidth = 850;
     const targetHeight = 550;
@@ -15,10 +17,7 @@ exports.processImageFile = async (file) => {
     const safeBaseName = baseName.replace(/[^a-zA-Z0-9.\-_]/g, "_") || "image";
     const random = crypto.randomBytes(6).toString("hex");
     const processedFilename = `${Date.now()}-${random}-${safeBaseName}.jpg`;
-    const processedFilePath = path.join(
-      path.dirname(file.path),
-      processedFilename
-    );
+    processedFilePath = path.join(TEMP_DIR, processedFilename);
 
     // Read into memory first so sharp never holds the original open
     // (an open handle makes the delete below fail with EPERM on Windows)
@@ -53,6 +52,7 @@ exports.processImageFile = async (file) => {
     };
   } catch (err) {
     console.error("Image processing error:", err);
+    await removeTempFile(processedFilePath); // half-written copy
     throw err;
   }
 };
