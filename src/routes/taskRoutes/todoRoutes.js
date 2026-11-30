@@ -13,7 +13,7 @@ const {
   getTodosByTags,
 } = require("../../controllers/taskController/todoController");
 const { protect, authorize } = require("../../middleware/authMiddleware");
-const { todoUpload } = require("../../middleware/repairUpload");
+const { taskAttachmentUpload } = require("../../middleware/repairUpload");
 const { TEAM_ROLES } = require("../../constants/roles");
 
 const ALLOWED_ROLES = ["Admin", "OfficeAdmin", ...TEAM_ROLES];
@@ -23,7 +23,7 @@ router.post(
   "/create",
   protect,
   authorize(...ALLOWED_ROLES),
-  todoUpload.array("attachments"),
+  taskAttachmentUpload.todo,
   createTodo,
 );
 
@@ -41,7 +41,7 @@ router.put(
   "/:id",
   protect,
   authorize(...ALLOWED_ROLES),
-  todoUpload.array("attachments"),
+  taskAttachmentUpload.todo,
   updateTodo,
 );
 // Close Todo

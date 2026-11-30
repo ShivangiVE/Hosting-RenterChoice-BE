@@ -4,7 +4,18 @@ const User = require("../../models/User");
 const Category = require("../../models/repairCategories");
 const { sendSuccess, sendError } = require("../../utils/response");
 const Counter = require("../../utils/Counter");
-const { uploadFile, deleteFile } = require("../../utils/storageService");
+const {
+  withUploadCleanup,
+  finishAttachmentUpdate,
+} = require("../../utils/repairAttachments");
+const {
+  TODO_UPLOAD_FOLDER,
+  validateNewFiles,
+  prepareTaskAttachmentUpdate,
+  applyTaskAttachmentUpdate,
+  uploadNewFiles,
+  deleteTaskFiles,
+} = require("../../utils/taskAttachments");
 const { createNotification } = require("../../services/notificationService");
 const { getIO } = require("../../../socket");
 const {
@@ -92,7 +103,7 @@ exports.getNextTodoNumber = async (req, res) => {
 };
 
 // CREATE Todo
-exports.createTodo = async (req, res) => {
+exports.createTodo = withUploadCleanup(async (req, res) => {
   try {
     const { category, description, tags, todoColor } = req.body;
    
@@ -140,27 +151,17 @@ exports.createTodo = async (req, res) => {
       );
     }
 
-    const attachments = [];
-    if (req.files?.length) {
-      for (const file of req.files) {
-        const fileUrl = await uploadFile(file, "uploads/Repair/todos");
-        attachments.push({
-          fileName: file.originalname,
-          fileUrl,
-          fileType: file.mimetype.startsWith("image")
-            ? "image"
-            : file.mimetype.startsWith("video")
-              ? "video"
-              : "document",
-        });
-      }
-    }
-    todo.attachments = attachments;
+    const fileError = await validateNewFiles(req);
+    if (fileError) return sendError(res, fileError, 400);
+
+    // Valid → now safe to upload files
+    todo.attachments = await uploadNewFiles(req, TODO_UPLOAD_FOLDER);
 
     const nextNumber = await getNextSequence("todo");
     todo.todoNumber = formatSequence("TODO", nextNumber);
 
     await todo.save();
+    req.repairUploadsCommitted = true;
     auditTodo(req, todo, "created", `${todoLabel(todo)} created`);
 
     sendSuccess(res, "Todo created successfully", { todo }, 201);
@@ -193,7 +194,7 @@ exports.createTodo = async (req, res) => {
   } catch (err) {
     return sendError(res, err.message || "Failed to create todo", 500);
   }
-};
+});
 
 // GET Todos
 exports.getTodos = async (req, res) => {
@@ -376,17 +377,14 @@ exports.getTodoDetails = async (req, res) => {
 };
 
 // UPDATE Todo
-exports.updateTodo = async (req, res) => {
+exports.updateTodo = withUploadCleanup(async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!(await ensureTodoInScope(req, res, id))) return;
 
-    // Whitelist: only the editable fields (+ the attachments keep-list)
-    const updateData = pickFields(req.body, [
-      ...TODO_EDITABLE_FIELDS,
-      "existingAttachments",
-    ]);
+    // Whitelist: only the editable fields (attachments are handled below)
+    const updateData = pickFields(req.body, TODO_EDITABLE_FIELDS);
     if (updateData.tags !== undefined) {
       updateData.tags = cleanTags(updateData.tags);
     }
@@ -431,61 +429,40 @@ exports.updateTodo = async (req, res) => {
       return sendError(res, "Todo not found", 404);
     }
 
-    // Handle file attachments
-    let attachments = [];
-
-    // Handle existing attachments - only keep those specified
-    if (
-      updateData.existingAttachments &&
-      Array.isArray(updateData.existingAttachments)
-    ) {
-      attachments = existingTodo.attachments.filter((att) =>
-        updateData.existingAttachments.includes(att.fileUrl),
+    // Attachments: validate first, upload, save; removed files are deleted
+    // only after the save
+    const attachmentPlan = await prepareTaskAttachmentUpdate(existingTodo, req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+    if (attachmentPlan.changed) {
+      updateData.attachments = await applyTaskAttachmentUpdate(
+        req,
+        attachmentPlan,
+        TODO_UPLOAD_FOLDER,
       );
     }
 
-    // Add new uploaded files
-    if (req.files?.length) {
-      for (const file of req.files) {
-        const fileUrl = await uploadFile(file, "uploads/Repair/todos");
-        attachments.push({
-          fileName: file.originalname,
-          fileUrl,
-          fileType: file.mimetype.startsWith("image")
-            ? "image"
-            : file.mimetype.startsWith("video")
-              ? "video"
-              : "document",
-        });
-      }
-    }
+    const todo = await Todo.findByIdAndUpdate(id, updateData, { new: true });
+    await finishAttachmentUpdate(req, attachmentPlan, !!todo);
+    if (!todo) return sendError(res, "Todo not found", 404);
 
-    const removed = existingTodo.attachments.filter(
-      (att) => !attachments.some((a) => a.fileUrl === att.fileUrl),
-    );
-    for (const r of removed) await deleteFile(r.fileUrl);
-
-    updateData.attachments = attachments;
-    delete updateData.existingAttachments;
-
-    const todo = await Todo.findByIdAndUpdate(id, updateData, { new: true })
-      .populate("category", "name")
-      .populate("assignedTo", "preferredName email")
-      .populate("createdBy", "preferredName email");
+    // Populated after the commit: a populate failure can't undo saved files
+    await todo.populate([
+      { path: "category", select: "name" },
+      { path: "assignedTo", select: "preferredName email" },
+      { path: "createdBy", select: "preferredName email" },
+    ]);
 
     // Audit: only fields that actually changed; reassignment → "assigned"
-    if (todo) {
-      const changes = diffFields(existingTodo, todo, TODO_AUDIT_FIELDS);
-      if (changes.length) {
-        const reassigned = changes.some((c) => c.field === "assignedTo");
-        auditTodo(
-          req,
-          todo,
-          reassigned ? "assigned" : "updated",
-          `${todoLabel(todo)} ${reassigned ? "reassigned" : "updated"}`,
-          changes,
-        );
-      }
+    const changes = diffFields(existingTodo, todo, TODO_AUDIT_FIELDS);
+    if (changes.length) {
+      const reassigned = changes.some((c) => c.field === "assignedTo");
+      auditTodo(
+        req,
+        todo,
+        reassigned ? "assigned" : "updated",
+        `${todoLabel(todo)} ${reassigned ? "reassigned" : "updated"}`,
+        changes,
+      );
     }
 
     sendSuccess(res, "Todo updated successfully", { todo });
@@ -522,7 +499,7 @@ exports.updateTodo = async (req, res) => {
     console.error("Update todo error:", err);
     return sendError(res, err.message || "Failed to update todo", 500);
   }
-};
+});
 
 // CLOSE Todo
 exports.closeTodo = async (req, res) => {
@@ -659,9 +636,9 @@ exports.deleteTodo = async (req, res) => {
     if (todo.createdBy.toString() !== req.user._id.toString()) {
       return sendError(res, "You are not authorized to delete this todo", 403);
     }
-    for (const att of todo.attachments) await deleteFile(att.fileUrl);
-    // Delete todo
-    await Todo.findByIdAndDelete(id);
+    // Delete the record first, then its files
+    const deleted = await Todo.findByIdAndDelete(id);
+    await deleteTaskFiles(deleted);
     auditTodo(req, todo, "deleted", `${todoLabel(todo)} deleted`);
     return sendSuccess(res, "Todo deleted successfully");
   } catch (err) {
@@ -696,9 +673,9 @@ exports.bulkDeleteTodos = async (req, res) => {
         continue;
       }
 
-      for (const att of todo.attachments) await deleteFile(att.fileUrl);
-
-      await Todo.findByIdAndDelete(todo._id);
+      // Record first, then its files
+      const deleted = await Todo.findByIdAndDelete(todo._id);
+      await deleteTaskFiles(deleted);
       auditEntries.push(
         todoAuditEntry(req, todo, "deleted", `${todoLabel(todo)} deleted (bulk)`),
       );

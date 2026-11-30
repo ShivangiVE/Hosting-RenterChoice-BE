@@ -121,26 +121,6 @@ const serviceAgreementUpload = withLimitInfo(
   20,
 );
 
-// Task Uploads
-const taskUpload = withLimitInfo(
-  multer({
-    storage: createStorage("tasks"),
-    fileFilter,
-    limits: { fileSize: 20 * 1024 * 1024 },
-  }),
-  20,
-);
-
-// ToDo Upload
-const todoUpload = withLimitInfo(
-  multer({
-    storage: createStorage("todos"),
-    fileFilter,
-    limits: { fileSize: 20 * 1024 * 1024 },
-  }),
-  20,
-);
-
 // Invoice Uploads (vendor invoice drafts + upload-later flow)
 const invoiceUpload = withLimitInfo(
   multer({
@@ -204,12 +184,32 @@ const repairAttachmentUpload = {
   serviceAgreement: createAttachmentUpload("serviceAgreements"),
 };
 
+// ── Task / To-Do attachments (create + update) ───────────────────────────
+// Same checks as WO / SA, one multi-file field: `attachments`. Content checks
+// run in the controller (utils/taskAttachments).
+const createTaskAttachmentUpload = (folderName) => [
+  checkAttachmentContentLength,
+  withLimitInfo(
+    multer({
+      storage: createStorage(folderName),
+      fileFilter: attachmentFileFilter,
+      limits: { fileSize: MAX_VIDEO_BYTES, files: MAX_ATTACHMENTS },
+    }),
+    MAX_VIDEO_BYTES / (1024 * 1024),
+    { repairAttachments: true },
+  ).array("attachments", MAX_ATTACHMENTS),
+];
+
+const taskAttachmentUpload = {
+  task: createTaskAttachmentUpload("tasks"),
+  todo: createTaskAttachmentUpload("todos"),
+};
+
 module.exports = {
   repairAttachmentUpload,
+  taskAttachmentUpload,
   workOrderUpload,
   serviceAgreementUpload,
-  taskUpload,
-  todoUpload,
   invoiceUpload,
   REPAIR_INVALID_TYPE_MESSAGE,
 };

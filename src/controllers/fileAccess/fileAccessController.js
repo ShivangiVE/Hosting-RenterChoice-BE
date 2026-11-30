@@ -18,7 +18,7 @@ const BATCH_CONCURRENCY = 10;
  * One URL → { url, expiresAt } | { invalid: true } | { denied: true }.
  * Folder not enforced: a deny is logged and the link is still returned.
  */
-const resolveFileLink = async (req, url) => {
+const resolveFileLink = async (req, url, download = false) => {
   const key = toKey(url);
   if (!key) return { invalid: true };
 
@@ -28,10 +28,10 @@ const resolveFileLink = async (req, url) => {
     logAccessDecision(req, decision, enforced);
     if (enforced) return { denied: true };
   }
-  return signFileUrl(key, decision.meta);
+  return signFileUrl(key, decision.meta, { download });
 };
 
-// GET /api/files/access?url=/uploads/...
+// GET /api/files/access?url=/uploads/...  (&download=1 → served as an attachment)
 exports.getFileAccess = async (req, res) => {
   try {
     const { url } = req.query;
@@ -39,7 +39,7 @@ exports.getFileAccess = async (req, res) => {
       return sendError(res, "A file url is required", 400);
     }
 
-    const result = await resolveFileLink(req, url);
+    const result = await resolveFileLink(req, url, req.query.download === "1");
     if (result.invalid) return sendError(res, "Invalid file url", 400);
     if (result.denied) return sendError(res, "File not found", 404);
 
@@ -53,7 +53,7 @@ exports.getFileAccess = async (req, res) => {
   }
 };
 
-// POST /api/files/access/batch { urls: [] } → { results: { [url]: {url, expiresAt} | null } }
+// POST /api/files/access/batch { urls: [], download?: true } → { results: { [url]: {url, expiresAt} | null } }
 exports.getFileAccessBatch = async (req, res) => {
   try {
     const { urls } = req.body || {};
@@ -67,13 +67,14 @@ exports.getFileAccessBatch = async (req, res) => {
       return sendError(res, "Each url must be a string", 400);
     }
 
+    const download = req.body.download === true;
     const unique = [...new Set(urls)];
     const results = {};
 
     for (let i = 0; i < unique.length; i += BATCH_CONCURRENCY) {
       const chunk = unique.slice(i, i + BATCH_CONCURRENCY);
       const links = await Promise.all(
-        chunk.map((u) => resolveFileLink(req, u).catch(() => ({ invalid: true }))),
+        chunk.map((u) => resolveFileLink(req, u, download).catch(() => ({ invalid: true }))),
       );
       chunk.forEach((u, j) => {
         const link = links[j];
@@ -91,10 +92,11 @@ exports.getFileAccessBatch = async (req, res) => {
   }
 };
 
-// GET /api/files/raw?k=&e=&s=  (no Bearer — the signature is the credential)
+// GET /api/files/raw?k=&e=&s=[&d=1]  (no Bearer — the signature is the credential)
 exports.serveSignedFile = (req, res) => {
   const { k, e, s } = req.query;
-  const check = verifyLocalSignature(k, e, s);
+  const download = req.query.d === "1";
+  const check = verifyLocalSignature(k, e, s, Date.now(), download);
   if (!check.ok) return sendError(res, "File not found", 404);
 
   const filePath = localPathFor(check.key);
@@ -102,7 +104,7 @@ exports.serveSignedFile = (req, res) => {
     return sendError(res, "File not found", 404);
   }
 
-  setSignedFileHeaders(res, check.key);
+  setSignedFileHeaders(res, check.key, { download });
   // sendFile handles Range / HEAD; our Content-Type and Cache-Control stay
   return res.sendFile(
     filePath,

@@ -17,7 +17,7 @@ const {
   getAssignedToMe,
 } = require("../../controllers/taskController/taskController");
 const { protect, authorize } = require("../../middleware/authMiddleware");
-const { taskUpload } = require("../../middleware/repairUpload");
+const { taskAttachmentUpload } = require("../../middleware/repairUpload");
 const {
   TEAM_ROLES,
   ALLOWED_INTERNAL_ROLES,
@@ -30,7 +30,7 @@ router.post(
   "/create",
   protect,
   authorize(...ALLOWED_ROLES),
-  taskUpload.array("attachments"),
+  taskAttachmentUpload.task,
   createTask,
 );
 
@@ -61,7 +61,7 @@ router.put(
   "/:id",
   protect,
   authorize(...ALLOWED_ROLES),
-  taskUpload.array("attachments"),
+  taskAttachmentUpload.task,
   updateTask,
 );
 

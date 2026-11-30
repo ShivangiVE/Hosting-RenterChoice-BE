@@ -9,6 +9,7 @@ const {
   getFileViewUrl,
 } = require("../../utils/storageService");
 const { sendError, sendSuccess } = require("../../utils/response");
+const { withVendorAttachmentAccess } = require("../../utils/vendorGuards");
 const {
   toKey: toFileKey,
   signFileUrl,
@@ -293,7 +294,9 @@ exports.finalizeInvoiceLater = async (req, res) => {
       "INVOICE_UPLOAD_PENDING",
     );
 
-    return sendSuccess(res, "Invoice uploaded successfully", { workOrder });
+    return sendSuccess(res, "Invoice uploaded successfully", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to finalize invoice", 500);
   }
@@ -373,7 +376,11 @@ exports.finalizeServiceAgreementInvoice = async (req, res) => {
     }).catch(console.error);
 
     return sendSuccess(res, "Invoice uploaded successfully", {
-      serviceAgreement,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        serviceAgreement,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(

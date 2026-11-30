@@ -1,6 +1,7 @@
 const express = require("express");
 
 const { protect, authorize } = require("../../middleware/authMiddleware");
+const { ACCOUNTS_ROLES } = require("../../constants/roles");
 
 const {
   createAccount,
@@ -25,13 +26,24 @@ router.get(
   previewAccountNumber,
 );
 
-router.get("/", protect, getAccounts);
+// Reads: Accounts roles only (every current caller is one)
+router.get("/", protect, authorize(...ACCOUNTS_ROLES), getAccounts);
 
-router.get("/dropdown", protect, getAccountsDropdown);
+router.get(
+  "/dropdown",
+  protect,
+  authorize(...ACCOUNTS_ROLES),
+  getAccountsDropdown,
+);
 
-router.get("/:id", protect, getAccountById);
+router.get("/:id", protect, authorize(...ACCOUNTS_ROLES), getAccountById);
 
-router.get("/:accountId/subaccounts", protect, getSubAccounts);
+router.get(
+  "/:accountId/subaccounts",
+  protect,
+  authorize(...ACCOUNTS_ROLES),
+  getSubAccounts,
+);
 
 router.put("/:id", protect, authorize("Admin"), updateAccount);
 
