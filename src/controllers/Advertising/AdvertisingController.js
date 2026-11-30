@@ -9,6 +9,8 @@ const {
   uploadFile,
 } = require("../../utils/storageService");
 const { processImageFile } = require("../../utils/resizeImage");
+const { scanGate, sendScanBlock } = require("../../utils/malwareScan");
+const { validateAdvertisingFiles } = require("../../utils/advertisingMedia");
 
 // Helper function to determine media type
 const getMediaType = (mimeType) => {
@@ -26,6 +28,10 @@ exports.uploadAdvertisingMedia = async (req, res) => {
     if (!req.files || req.files.length === 0) {
       return sendError(res, "No files uploaded", 400);
     }
+
+    // Real content of every file, before any is resized or stored
+    const fileError = await validateAdvertisingFiles(req.files);
+    if (fileError) return sendError(res, fileError, 400);
 
     const uploadedMedia = [];
 
@@ -46,7 +52,11 @@ exports.uploadAdvertisingMedia = async (req, res) => {
       // Upload processed file to storage
       const fileUrl = await uploadFile(
         processedFile,
-        `uploads/advertising/${mediaType}s`
+        `uploads/advertising/${mediaType}s`,
+        {
+          uploadedBy: req.user._id,
+          actorId: req.impersonatedBy || req.user._id,
+        }
       );
 
       // Save in DB
@@ -196,6 +206,10 @@ exports.downloadAdvertisingMedia = async (req, res) => {
     const { id } = req.params;
     const media = await AdvertisingMedia.findById(id);
     if (!media) return sendError(res, "Media not found", 404);
+
+    // Virus scan (after the access check)
+    const gate = await scanGate(media.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
 
     if (!fileExists(media.fileUrl)) {
       return sendError(res, "File not found on server", 404);

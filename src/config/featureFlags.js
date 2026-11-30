@@ -70,8 +70,30 @@ const isEnforced = (folder) => {
   );
 };
 
+/**
+ * Virus scan (utils/malwareScan; provider = MALWARE_SCAN_PROVIDER env).
+ *
+ * false → log only: files are served exactly as before; verdicts are stored
+ *         and "file_scan_would_block" is logged (ids, folder, status only).
+ * true  → pending files answer 409, blocked files 410, infected files are
+ *         deleted and reported.
+ */
+const MALWARE_SCAN_ENFORCE = true;
+
+/**
+ * Upload folders that are never virus-scanned (internal team only, scan cost):
+ * no FileScan row, always served, ignored by the sweep. Names as in
+ * FileScan.folder; exact match. Keep the GuardDuty prefixes in step
+ * (docs/PRODUCTION_CHECKLIST.md).
+ */
+const MALWARE_SCAN_SKIP_FOLDERS = Object.freeze(["advertising"]);
+const isScanSkipped = (folder) => MALWARE_SCAN_SKIP_FOLDERS.includes(folder);
+
 module.exports = {
   UNIT_LEVEL_ASSIGNMENT,
+  MALWARE_SCAN_ENFORCE,
+  MALWARE_SCAN_SKIP_FOLDERS,
+  isScanSkipped,
   FILE_ACCESS_ENFORCEABLE_FOLDERS,
   FILE_ACCESS_ENFORCE_FOLDERS,
   isEnforced,

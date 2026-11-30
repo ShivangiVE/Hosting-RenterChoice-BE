@@ -113,7 +113,7 @@ const errorHandler = (err, req, res, next) => {
     console.error(`[${req.method}] ${req.originalUrl}`, err);
   }
 
-  return sendError(res, message, status, code);
+  return sendError(res, message, status, { code });
 };
 
 module.exports = errorHandler;

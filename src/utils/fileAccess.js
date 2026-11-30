@@ -467,12 +467,12 @@ const countDirectUploadHit = (req, res, next) => {
 // ─── Direct /uploads block (enforced folders only) ─────────────────────────
 
 /**
- * Folder of a /uploads request path, normalised the way express.static and
+ * Key of a /uploads request path, normalised the way express.static and
  * the S3 fallback would resolve it ("//", "/./" and "\" collapse), so an odd
  * spelling of an enforced folder can't get served. null for ".." / bad encoding
  * (static and the S3 fallback refuse those themselves).
  */
-const folderOfUploadsPath = (reqPath) => {
+const keyOfUploadsPath = (reqPath) => {
   let decoded;
   try {
     decoded = decodeURIComponent(String(reqPath || ""));
@@ -483,7 +483,13 @@ const folderOfUploadsPath = (reqPath) => {
   if (!segs.length || segs.includes("..")) return null;
   // folderOf matches "Repair" exactly; a case-insensitive disk would serve "repair/…"
   if (segs[0].toLowerCase() === "repair") segs[0] = "Repair";
-  return folderOf(["uploads", ...segs].join("/"));
+  return ["uploads", ...segs].join("/");
+};
+
+/** Folder of a /uploads request path (see keyOfUploadsPath), or null */
+const folderOfUploadsPath = (reqPath) => {
+  const key = keyOfUploadsPath(reqPath);
+  return key ? folderOf(key) : null;
 };
 
 /** Login page for blocked browser navigations, or null (→ 404) */
@@ -650,6 +656,7 @@ module.exports = {
   uploadsStaticHeaders,
   countDirectUploadHit,
   blockEnforcedUploads,
+  keyOfUploadsPath,
   // exported for tests
   folderOfUploadsPath,
   contentTypeFor,

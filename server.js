@@ -8,6 +8,7 @@ const { startJobs } = require("./src/jobs/reminder.job");
 const {
   startInvoiceDraftCleanupJob,
 } = require("./src/jobs/invoiceDraftCleanup.job");
+const { sweepTempFiles } = require("./src/utils/uploadTemp");
 
 const PORT = process.env.PORT || 5000;
 
@@ -43,6 +44,9 @@ connectDB()
 
     startJobs();
     startInvoiceDraftCleanupJob();
+    sweepTempFiles().catch((err) =>
+      console.error("Upload temp sweep failed:", err.message),
+    );
 
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
   })

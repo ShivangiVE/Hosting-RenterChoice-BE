@@ -116,7 +116,7 @@ const authorize = (...roles) => {
         res,
         `User role ${req.user.role} is not authorized`,
         403,
-        "ROLE_NOT_AUTHORIZED",
+        { code: "ROLE_NOT_AUTHORIZED" },
       );
     }
 

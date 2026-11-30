@@ -1,17 +1,10 @@
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
-
-// Create upload directory
-const uploadDir = path.join(__dirname, "../../uploads/documents");
-
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+const { TEMP_DIR, tempUploader } = require("../utils/uploadTemp");
 
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    cb(null, uploadDir);
+    cb(null, TEMP_DIR);
   },
   filename: function (req, file, cb) {
     const uniqueName =
@@ -73,4 +66,4 @@ const documentUpload = multer({
   },
 });
 
-module.exports = documentUpload;
+module.exports = tempUploader(documentUpload);

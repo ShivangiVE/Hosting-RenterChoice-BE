@@ -6,6 +6,8 @@ require("../processors/broadcastAlertProcessor");
 require("../processors/notificationDigestProcessor");
 require("../processors/paymentInfoPurgeService");
 require("../processors/emailQueueProcessor");
+require("../processors/fileScanProcessor");
+require("../processors/uploadTempProcessor");
 require("../registries/rules");
 
 const { getJobs } = require("./registry");
