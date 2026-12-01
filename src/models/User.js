@@ -108,11 +108,10 @@ const userSchema = new mongoose.Schema(
     },
     ownerInviteSentAt: { type: Date, default: null },
 
-    // Brokerage/Team whose deactivation switched this user off (null = not cascaded).
-    // Reactivating that brokerage/team re-activates only these users.
+    // Brokerage / Team, or Company (vendors), whose deactivation switched this
+    // user off (null = not cascaded). Reactivating it re-activates only these users.
     deactivatedVia: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Team",
       default: null,
       index: true,
     },

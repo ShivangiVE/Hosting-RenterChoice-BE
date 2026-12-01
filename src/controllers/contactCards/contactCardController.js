@@ -10,6 +10,7 @@ const { sendError, sendSuccess } = require("../../utils/response");
 const User = require("../../models/User");
 const { createOwnerUser } = require("../../utils/createOwnerUser");
 const { getContactCardScope } = require("../../utils/contactCardScope");
+const { deactivateCompanies } = require("../../utils/companyVendorCascade");
 
 const normalizeEmail = (e) =>
   String(e || "")
@@ -365,10 +366,8 @@ exports.bulkDeleteContacts = async (req, res) => {
         : null,
 
       companyIds.length
-        ? Company.updateMany(
-            { _id: { $in: companyIds }, ...(scope?.companyFilter || {}) },
-            { $set: { isActive: false, deactivatedAt: new Date() } },
-          )
+        ? // Their vendors are deactivated with them
+          deactivateCompanies(req, companyIds, scope?.companyFilter || {})
         : null,
     ]);
 

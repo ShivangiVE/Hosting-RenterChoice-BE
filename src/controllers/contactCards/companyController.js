@@ -18,6 +18,9 @@ const AuditService = require("../../services/auditService");
 const { validateEpayPayload } = require("../../utils/epayPayload");
 const endUserSessions = require("../../utils/endUserSessions");
 const {
+  reactivateCompanyWithVendors,
+} = require("../../utils/companyVendorCascade");
+const {
   getContactCardScope,
   findCompanyInScope,
   getCompanyScopeFilter,
@@ -238,7 +241,10 @@ exports.getCompanyWorkOrders = async (req, res) => {
 
     if (!(await ensureCompanyInScope(req, res, id))) return;
 
-    const vendorIds = await resolveCompanyVendorIds(id);
+    // Jobs stay with the company even if that vendor is inactive
+    const vendorIds = await resolveCompanyVendorIds(id, {
+      includeInactive: true,
+    });
     if (vendorIds.length === 0) {
       return sendSuccess(res, "Work orders fetched", {
         workOrders: [],
@@ -285,7 +291,10 @@ exports.getCompanyServiceAgreements = async (req, res) => {
 
     if (!(await ensureCompanyInScope(req, res, id))) return;
 
-    const vendorIds = await resolveCompanyVendorIds(id);
+    // Jobs stay with the company even if that vendor is inactive
+    const vendorIds = await resolveCompanyVendorIds(id, {
+      includeInactive: true,
+    });
     if (vendorIds.length === 0) {
       return sendSuccess(res, "Service agreements fetched", {
         serviceAgreements: [],
@@ -480,20 +489,16 @@ exports.reactivateCompany = async (req, res) => {
     // Banking details erased by the 72-hour retention job cannot be restored
     const paymentInfoWasPurged = Boolean(company.paymentInfoPurgedAt);
 
-    // findByIdAndUpdate → the syncDeactivatedAt hook clears deactivatedAt
-    const updated = await Company.findByIdAndUpdate(
-      id,
-      {
-        $set: {
-          isActive: true,
-          lastUpdatedBy: req.user?._id,
-          lastUpdatedAt: new Date(),
-        },
-      },
-      { new: true },
-    )
-      .populate("vendorType", "name")
-      .populate("lastUpdatedBy", "preferredName email");
+    // The vendors this company's deactivation switched off come back with it
+    const { company: updated, vendorCount } =
+      await reactivateCompanyWithVendors(req, id);
+    if (!updated) {
+      return sendError(res, "This company is already active", 400);
+    }
+    await updated.populate([
+      { path: "vendorType", select: "name" },
+      { path: "lastUpdatedBy", select: "preferredName email" },
+    ]);
 
     await AuditService.logActivity({
       module: "Company",
@@ -501,7 +506,7 @@ exports.reactivateCompany = async (req, res) => {
       entityId: company._id,
       userId: req.user?._id,
       description:
-        `Reactivated company ${company.companyName} (#${company.companyAccountNumber})` +
+        `Reactivated company ${company.companyName} (#${company.companyAccountNumber}), ${vendorCount} vendor${vendorCount === 1 ? "" : "s"} activated` +
         (paymentInfoWasPurged
           ? " — banking details had already been erased under the retention policy"
           : ""),
@@ -528,10 +533,13 @@ exports.removeVendorFromCompany = async (req, res) => {
         _id: vendorId,
         company: companyId,
         role: "Vendor",
-        isActive: true,
+        // Also a vendor this company's deactivation switched off: clearing the
+        // marker keeps them off when the company is reactivated
+        $or: [{ isActive: true }, { deactivatedVia: companyId }],
       },
       {
         isActive: false,
+        deactivatedVia: null,
       },
       { new: true },
     );

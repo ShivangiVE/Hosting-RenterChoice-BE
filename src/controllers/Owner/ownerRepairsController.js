@@ -112,18 +112,23 @@ const toOwnerStatusLabel = (r) => {
  * Edit:   own request, still open and still waiting for approval.
  * Cancel: own request, still open, and no vendor arranged yet
  *         (pending approval, or approved but not assigned).
+ * Both:   the building is still in the owner's scope (Active portfolio).
  * The DB filters below enforce the same rules atomically on write. */
-const ownerBase = (id, ownerId) => ({
+const ownerBase = (id, ownerId, buildingIds) => ({
   _id: id,
   createdBy: ownerId,
   source: "owner",
   status: "open",
+  building: { $in: buildingIds },
 });
 
-const editableFilter = (id, ownerId) => ({
-  ...ownerBase(id, ownerId),
+const editableFilter = (id, ownerId, buildingIds) => ({
+  ...ownerBase(id, ownerId, buildingIds),
   reviewStatus: "pending_review",
 });
+
+const isBuildingIn = (buildingIds, building) =>
+  buildingIds.some((b) => String(b) === String(building));
 
 const ownerActions = (r, ownerId) => {
   const ownOpen =
@@ -145,18 +150,20 @@ const ownerActions = (r, ownerId) => {
 };
 
 // Explains WHY an edit/cancel was refused (only runs on the failure path)
-const sendActionDenied = async (res, id, ownerId, action) => {
+const sendActionDenied = async (res, id, ownerId, action, buildingIds) => {
   const wo = await WorkOrder.findById(id)
     .select(
-      "createdBy source status reviewStatus cancelledAt vendor assignmentType",
+      "createdBy source status reviewStatus cancelledAt vendor assignmentType building",
     )
     .lean();
 
-  // Not theirs → behave as if it doesn't exist (no information leak)
+  // Not theirs, or on a building no longer in their scope → behave as if it
+  // doesn't exist (no information leak)
   if (
     !wo ||
     wo.source !== "owner" ||
-    String(wo.createdBy) !== String(ownerId)
+    String(wo.createdBy) !== String(ownerId) ||
+    !isBuildingIn(buildingIds, wo.building)
   ) {
     return sendError(res, "Request not found", 404);
   }
@@ -643,13 +650,17 @@ exports.updateOwnerWorkOrder = async (req, res) => {
       return sendError(res, input.error, 400);
     }
 
+    const { buildingIds } = await getOwnerDocumentScope(ownerId);
+
     // Cheap pre-check so we never upload a file for a request that can't change
-    const current = await WorkOrder.findOne(editableFilter(id, ownerId))
+    const current = await WorkOrder.findOne(
+      editableFilter(id, ownerId, buildingIds),
+    )
       .select("fileUrl attachments")
       .lean();
     if (!current) {
       discardUpload(req);
-      return sendActionDenied(res, id, ownerId, "edit");
+      return sendActionDenied(res, id, ownerId, "edit", buildingIds);
     }
 
     if (req.file) {
@@ -671,7 +682,7 @@ exports.updateOwnerWorkOrder = async (req, res) => {
 
     // Atomic: fails if the team approved/rejected it in the meantime
     const updated = await WorkOrder.findOneAndUpdate(
-      editableFilter(id, ownerId),
+      editableFilter(id, ownerId, buildingIds),
       { $set },
       { new: true, runValidators: true },
     )
@@ -680,7 +691,7 @@ exports.updateOwnerWorkOrder = async (req, res) => {
 
     if (!updated) {
       if (newFileUrl) deleteFile(newFileUrl).catch(() => {});
-      return sendActionDenied(res, id, ownerId, "edit");
+      return sendActionDenied(res, id, ownerId, "edit", buildingIds);
     }
 
     // Replace succeeded → old file is no longer referenced
@@ -741,10 +752,11 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
       cancelReason: reason || null,
     };
     const SELECT = "workOrderNumber reviewStatus reviewedBy";
+    const { buildingIds } = await getOwnerDocumentScope(ownerId);
 
     // 1) Still waiting for approval → also mark the review as cancelled
     let wo = await WorkOrder.findOneAndUpdate(
-      { ...ownerBase(id, ownerId), reviewStatus: "pending_review" },
+      editableFilter(id, ownerId, buildingIds),
       { $set: { ...fields, reviewStatus: "cancelled" } },
       { new: true },
     )
@@ -755,7 +767,7 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
     if (!wo) {
       wo = await WorkOrder.findOneAndUpdate(
         {
-          ...ownerBase(id, ownerId),
+          ...ownerBase(id, ownerId, buildingIds),
           reviewStatus: "approved",
           vendor: null,
           assignmentType: "unassigned",
@@ -767,7 +779,7 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
         .lean();
     }
 
-    if (!wo) return sendActionDenied(res, id, ownerId, "cancel");
+    if (!wo) return sendActionDenied(res, id, ownerId, "cancel", buildingIds);
 
     // Approvers no longer need to act on it
     resolveNotificationsForEntity(wo._id, ["OWNER_REQUEST_SUBMITTED"]).catch(
@@ -853,15 +865,15 @@ exports.reviewOwnerRequest = async (req, res) => {
           };
 
     // Atomic: only a request still awaiting approval can change
-    const wo = await WorkOrder.findOneAndUpdate(
+    const reviewed = await WorkOrder.findOneAndUpdate(
       { _id: id, reviewStatus: "pending_review" },
       update,
       { new: true },
     )
-      .select("workOrderNumber reviewStatus status createdBy")
+      .select("workOrderNumber reviewStatus status createdBy building")
       .lean();
 
-    if (!wo) {
+    if (!reviewed) {
       const current = await WorkOrder.findById(id)
         .select("reviewStatus")
         .lean();
@@ -875,26 +887,38 @@ exports.reviewOwnerRequest = async (req, res) => {
       );
     }
 
+    // building is only for the notification below, not for the response
+    const { building, ...wo } = reviewed;
+
     // Clear the "needs approval" alert for EVERY approver (popup or table, same result)
     resolveNotificationsForEntity(wo._id, ["OWNER_REQUEST_SUBMITTED"]).catch(
       (e) => console.error("Resolve owner request notifications failed:", e),
     );
 
-    createNotification({
-      user: wo.createdBy,
-      role: "Owner",
-      type: "OWNER_REQUEST_REVIEWED",
-      title:
-        action === "approve"
-          ? "Repair Request Approved"
-          : "Repair Request Not Approved",
-      message:
-        action === "approve"
-          ? `${wo.workOrderNumber} was approved and is being arranged.`
-          : `${wo.workOrderNumber} was not approved. Reason: ${notes}`,
-      entityType: "WorkOrder",
-      entityId: wo._id,
-    }).catch((e) => console.error("Owner review notification failed:", e));
+    // Only while the building is still in the owner's scope (Active portfolio)
+    getOwnerDocumentScope(wo.createdBy)
+      .then(({ buildingIds }) =>
+        isBuildingIn(buildingIds, building)
+          ? createNotification({
+              user: wo.createdBy,
+              role: "Owner",
+              type: "OWNER_REQUEST_REVIEWED",
+              title:
+                action === "approve"
+                  ? "Repair Request Approved"
+                  : "Repair Request Not Approved",
+              message:
+                action === "approve"
+                  ? `${wo.workOrderNumber} was approved and is being arranged.`
+                  : `${wo.workOrderNumber} was not approved. Reason: ${notes}`,
+              entityType: "WorkOrder",
+              entityId: wo._id,
+            })
+          : null,
+      )
+      .catch((e) =>
+        console.error("Owner review notification failed:", e?.name),
+      );
 
     return sendSuccess(
       res,

@@ -43,6 +43,9 @@ const findSignupPortfolio = (accountNumber) =>
     .select("_id portfolioName")
     .lean();
 
+const COMPANY_INACTIVE = "COMPANY_INACTIVE";
+const INVALID_COMPANY_NUMBER_MSG = "Invalid company account number";
+
 async function linkOrCreateOwnerContact(user, session) {
   const existing = await Contact.findOne({
     contactType: "Owner",
@@ -279,7 +282,7 @@ exports.register = async (req, res, next) => {
         isActive: true,
       }).lean();
       if (!companyDoc) {
-        return sendError(res, "Invalid company account number", 400);
+        return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
       }
     }
 
@@ -352,6 +355,19 @@ exports.register = async (req, res, next) => {
     let user;
     try {
       await session.withTransaction(async () => {
+        // The company may have been deactivated since the check above
+        if (
+          companyDoc &&
+          !(await Company.exists({
+            _id: companyDoc._id,
+            isActive: true,
+          }).session(session))
+        ) {
+          throw Object.assign(new Error(INVALID_COMPANY_NUMBER_MSG), {
+            code: COMPANY_INACTIVE,
+          });
+        }
+
         [user] = await User.create(
           [
             {
@@ -408,6 +424,9 @@ exports.register = async (req, res, next) => {
   } catch (err) {
     if (err?.code === 11000) {
       return sendError(res, "Email already registered", 409);
+    }
+    if (err?.code === COMPANY_INACTIVE) {
+      return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
     }
     if (err?.name === "ValidationError") {
       return sendError(res, err.message, 400);

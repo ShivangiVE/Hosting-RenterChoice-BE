@@ -2113,10 +2113,12 @@ exports.vendorRequestDueDateExtension = async (req, res) => {
     await workOrder.save();
 
     // Socket / Notification
-    getIO().emit("work-order:due-date-extension-requested", {
-      workOrderId: workOrder._id,
-      workOrderNumber: workOrder.workOrderNumber,
-    });
+    getIO()
+      .to(`workorder:${workOrder._id}`)
+      .emit("work-order:due-date-extension-requested", {
+        workOrderId: workOrder._id,
+        workOrderNumber: workOrder.workOrderNumber,
+      });
 
     getIO()
       .to(`workorder:${workOrder._id}`)

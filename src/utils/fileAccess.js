@@ -18,7 +18,10 @@ const {
   assertVendorCanAccessDocument,
   vendorCanViewAttachments,
 } = require("./vendorGuards");
-const { ownerCanAccessDocument } = require("./ownerDocumentScope");
+const {
+  getOwnerDocumentScope,
+  ownerCanAccessDocument,
+} = require("./ownerDocumentScope");
 const {
   TEAM_ROLES,
   ACCOUNTS_ROLES,
@@ -172,15 +175,17 @@ const RECORD_TYPES = {
         $or: [{ "attachments.url": { $in: urls } }, { fileUrl: { $in: urls } }],
       })
         .select(
-          "_id source createdBy attachments workOrderType vendor vendorResponse vendorResponses",
+          "_id source createdBy building attachments workOrderType vendor vendorResponse vendorResponses",
         )
         .limit(MAX_RECORDS)
         .lean(),
     check: async (req, wo) => {
       const { user } = req;
-      // Owner: own requests only (owner portal rule)
+      // Owner: own requests only, on a building in their scope (owner portal rule)
       if (user.role === "Owner") {
-        return wo.source === "owner" && sameUser(wo.createdBy, user);
+        if (wo.source !== "owner" || !sameUser(wo.createdBy, user)) return false;
+        const { buildingIds } = await getOwnerDocumentScope(user._id);
+        return buildingIds.some((b) => String(b) === String(wo.building));
       }
       if (user.role === "Vendor") {
         return vendorCanViewAttachments(user, wo, "workOrder");
