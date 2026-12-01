@@ -22,6 +22,13 @@ const { businessDaysElapsed } = require("../utils/businessDayMath");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// SWITCH: types listed here are paused — no reminders and no escalation; their
+// schedules stay as they are. Tenant contact is paused because vendors cannot
+// confirm it yet (nothing sets tenantContactConfirmedAt).
+// To turn it back on: [] — but first deal with the schedules that are then
+// older than 7 days, or they all auto-cancel their work orders at once.
+const PAUSED_REMINDER_TYPES = ["WORK_ORDER_TENANT_CONTACT_REMINDER"];
+
 const ESCALATIONS = {
   // "reminder alerts every 24 hours for 2 business days... after 2
   // business days no response the WO is cancelled from their system and
@@ -59,4 +66,4 @@ function getEscalationConfig(reminderType) {
   return ESCALATIONS[reminderType];
 }
 
-module.exports = { ESCALATIONS, getEscalationConfig };
+module.exports = { ESCALATIONS, PAUSED_REMINDER_TYPES, getEscalationConfig };

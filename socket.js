@@ -17,6 +17,7 @@ const {
 const { registerAuditRoomHandlers } = require("./src/sockets/auditRooms");
 const { toObjectIdString } = require("./src/services/audit/auditScope");
 const {
+  isOwnerChat,
   isParticipant,
   isConversationInScope,
   conversationScopeFilter,
@@ -249,6 +250,14 @@ module.exports = {
           if (!(await isConversationInScope(sender, convo))) {
             return socket.emit("chat_error", {
               message: "Conversation not found",
+            });
+          }
+
+          // Owner chats are sent over HTTP only (/api/owner-chats)
+          if (isOwnerChat(convo)) {
+            return socket.emit("chat_error", {
+              code: "USE_OWNER_CHAT_API",
+              message: "Messages in this chat can't be sent here.",
             });
           }
 

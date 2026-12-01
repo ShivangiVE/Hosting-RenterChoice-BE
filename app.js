@@ -36,6 +36,7 @@ const notificationPreferenceRoutes = require("./src/routes/notificationRoutes/no
 const pushTokenRoutes = require("./src/routes/notificationRoutes/pushTokenRoutes");
 const conversationRoutes = require("./src/routes/communication/conversationRoutes");
 const messageRoutes = require("./src/routes/communication/messageRoutes");
+const ownerChatRoutes = require("./src/routes/communication/ownerChatRoutes");
 const userPreferenceRoutes = require("./src/routes/userPreferenceRoutes/userPreferenceRoutes");
 const contactRoutes = require("./src/routes/contactCards/contactCardRoutes");
 const companyRoutes = require("./src/routes/contactCards/companyRoutes");
@@ -130,6 +131,7 @@ app.use("/api/notification-preferences", notificationPreferenceRoutes);
 app.use("/api/push-tokens", pushTokenRoutes);
 app.use("/api/conversations", conversationRoutes);
 app.use("/api/messages", messageRoutes);
+app.use("/api/owner-chats", ownerChatRoutes);
 app.use("/api", userPreferenceRoutes);
 app.use("/api/contacts", contactRoutes);
 app.use("/api/companies", companyRoutes);
