@@ -1,30 +1,35 @@
 const User = require("../../models/User");
 const Portfolio = require("../../models/Portfolio");
+const endUserSessions = require("../endUserSessions");
 
 /**
- * Bumps externalWebSessionVersion for owners who, after a deactivation,
- * have zero Active portfolios left. Assumes your external auth middleware
- * compares the JWT's session-version claim against user.externalWebSessionVersion
- * (the same field/pattern your User model already has for force-logout) —
- * confirm that check exists in authMiddleware; if it doesn't yet, this bump
- * is currently inert and you'll want to add it (standard "invalidate all
- * outstanding tokens" pattern).
+ * Ends every session of owners who, after a portfolio deactivation / delete,
+ * still have portfolios but none Active (same rule as login:
+ * assertOwnerPortfolioActive). Owners with zero portfolios stay allowed.
  */
 async function invalidateSessionsForOwnersWithNoActivePortfolio(ownerIds) {
   if (!ownerIds.length) return;
 
-  const stillActiveOwnerIds = await Portfolio.distinct("owners", {
-    owners: { $in: ownerIds },
-    status: "Active",
-  });
+  const [linkedOwnerIds, stillActiveOwnerIds] = await Promise.all([
+    Portfolio.distinct("owners", { owners: { $in: ownerIds } }),
+    Portfolio.distinct("owners", {
+      owners: { $in: ownerIds },
+      status: "Active",
+    }),
+  ]);
+  const linked = new Set(linkedOwnerIds.map(String));
   const stillActive = new Set(stillActiveOwnerIds.map(String));
-  const toLockOut = ownerIds.filter((id) => !stillActive.has(id));
+  const toLockOut = ownerIds.filter(
+    (id) => linked.has(id) && !stillActive.has(id),
+  );
 
   if (toLockOut.length) {
     await User.updateMany(
       { _id: { $in: toLockOut } },
       { $inc: { externalWebSessionVersion: 1 } },
     );
+    // All devices: tokens, push, live sockets (never throws)
+    await endUserSessions(toLockOut);
   }
 }
 

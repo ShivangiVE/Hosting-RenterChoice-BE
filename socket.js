@@ -6,9 +6,13 @@ const WorkOrder = require("./src/models/WorkOrder");
 const { canSendMessage } = require("./src/domain/chatPolicy");
 const allowedOrigins = require("./src/config/corsOrigins");
 const {
+  ACCOUNT_DEACTIVATED,
   PASSWORD_RESET_REQUIRED,
+  SESSION_REVOKED_CODE,
   getStaleTokenError,
+  isAccountDeactivated,
   isTokenIssuedBeforePasswordReset,
+  isTokenIssuedBeforeRevocation,
 } = require("./src/utils/forceReset/sessionCheck");
 const { registerAuditRoomHandlers } = require("./src/sockets/auditRooms");
 
@@ -48,12 +52,20 @@ module.exports = {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
         const user = await User.findById(decoded.id).select(
-          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion passwordChangedAt",
+          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion passwordChangedAt isActive sessionsRevokedAt",
         );
 
         if (!user) {
           const err = new Error("User not found");
           err.code = "USER_NOT_FOUND";
+          return next(err);
+        }
+
+        // ── Deactivated account (same rule as authMiddleware.protect) ────────
+        if (isAccountDeactivated(user)) {
+          const err = new Error("Account deactivated");
+          err.code = ACCOUNT_DEACTIVATED;
+          err.data = { code: ACCOUNT_DEACTIVATED };
           return next(err);
         }
 
@@ -68,6 +80,15 @@ module.exports = {
           err.code = code;
           // Socket.IO only sends message + data to the client
           err.data = { code };
+          return next(err);
+        }
+
+        // ── Sessions ended (same rule as authMiddleware.protect) ─────────────
+        // "Session expired" is the message clients already treat as SESSION_REPLACED
+        if (isTokenIssuedBeforeRevocation(decoded, user)) {
+          const err = new Error("Session expired");
+          err.code = SESSION_REVOKED_CODE;
+          err.data = { code: SESSION_REVOKED_CODE };
           return next(err);
         }
 

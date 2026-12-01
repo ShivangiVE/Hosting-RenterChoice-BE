@@ -22,7 +22,11 @@ async function getOwnerDocumentScope(ownerId) {
     return { portfolios: [], portfolioIds: [], buildingIds: [], buildings: [] };
   }
 
-  const direct = await Building.find({ portfolio: { $in: portfolioIds } })
+  // Top-level only: a unit's own portfolio can be stale after its building moves
+  const direct = await Building.find({
+    portfolio: { $in: portfolioIds },
+    parentBuilding: null,
+  })
     .select(BUILDING_FIELDS)
     .lean();
   const directIds = direct.map((b) => b._id);

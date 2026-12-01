@@ -189,6 +189,9 @@ const userSchema = new mongoose.Schema(
     // issued before it are rejected by protect + the socket handshake
     // (all platforms, incl. mobile)
     passwordChangedAt: { type: Date },
+    // Set by utils/endUserSessions: tokens issued before it are rejected by
+    // protect + the socket handshake (all platforms, incl. mobile)
+    sessionsRevokedAt: { type: Date, default: null },
     forceResetRun: { type: mongoose.Schema.Types.ObjectId, default: null },
 
     // Portfolio-deactivation "notify team admin" throttling (Owner login

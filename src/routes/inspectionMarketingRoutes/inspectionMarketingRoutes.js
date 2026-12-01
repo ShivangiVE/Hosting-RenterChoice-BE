@@ -13,10 +13,16 @@ const {
   updateMarketing,
   deleteMarketing,
 } = require("../../controllers/inspectionMarketing/inspectionMarketingController");
-const { TEAM_ROLES } = require("../../constants/roles");
+const {
+  TEAM_ROLES,
+  INTERNAL_ROLES: ALL_INTERNAL_ROLES,
+} = require("../../constants/roles");
 
 // Internal roles allowed
 const INTERNAL_ROLES = ["Admin", "OfficeAdmin", ...TEAM_ROLES];
+
+// Reads: every internal role, brokerage staff included (never Vendor/Owner/Tenant)
+const canRead = authorize(...ALL_INTERNAL_ROLES);
 
 // ========================= Inspections =========================
 router.post(
@@ -26,8 +32,8 @@ router.post(
   createInspectionForm,
 );
 
-router.get("/inspections", protect, getAllInspections);
-router.get("/inspection/:id", protect, getInspectionDetails);
+router.get("/inspections", protect, canRead, getAllInspections);
+router.get("/inspection/:id", protect, canRead, getInspectionDetails);
 
 router.put(
   "/inspection/:id",
@@ -51,8 +57,8 @@ router.post(
   createMarketingForm,
 );
 
-router.get("/marketings", protect, getAllMarketing);
-router.get("/marketing/:id", protect, getMarketingDetails);
+router.get("/marketings", protect, canRead, getAllMarketing);
+router.get("/marketing/:id", protect, canRead, getMarketingDetails);
 
 router.put(
   "/marketing/:id",

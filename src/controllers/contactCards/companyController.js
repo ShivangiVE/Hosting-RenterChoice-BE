@@ -16,6 +16,7 @@ const WorkOrder = require("../../models/WorkOrder");
 const ServiceAgreement = require("../../models/ServiceAgreement");
 const AuditService = require("../../services/auditService");
 const { validateEpayPayload } = require("../../utils/epayPayload");
+const endUserSessions = require("../../utils/endUserSessions");
 const {
   getContactCardScope,
   findCompanyInScope,
@@ -538,6 +539,9 @@ exports.removeVendorFromCompany = async (req, res) => {
     if (!vendor) {
       return sendError(res, "Vendor not found in this company", 404);
     }
+
+    // All devices: tokens, push, live sockets (never throws)
+    await endUserSessions([vendor._id]);
 
     return sendSuccess(res, "Vendor removed successfully");
   } catch (err) {
