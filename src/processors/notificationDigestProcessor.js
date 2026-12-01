@@ -1,6 +1,9 @@
 const NotificationDigestQueueItem = require("../models/NotificationDigestQueueItem");
 const User = require("../models/User");
 const { sendDigestEmail } = require("../services/notificationEmailService");
+const {
+  getCategoryPreference,
+} = require("../services/notificationPreferenceService");
 const { registerJob } = require("../jobs/registry");
 
 const TIERS = [
@@ -8,6 +11,15 @@ const TIERS = [
   { frequency: "every3days", cron: "0 7 */3 * *", label: "Every 3 Days" },
   { frequency: "weekly", cron: "0 7 * * 1", label: "Weekly" },
 ];
+
+// Items whose category still has email on (it may be off since they were queued)
+const withEmailOn = async (userId, items) => {
+  const emailOn = {};
+  for (const key of new Set(items.map((i) => i.categoryKey))) {
+    emailOn[key] = (await getCategoryPreference(userId, key)).emailEnabled;
+  }
+  return items.filter((i) => emailOn[i.categoryKey]);
+};
 
 const runTier = async (frequency, label) => {
   const items = await NotificationDigestQueueItem.find({
@@ -22,7 +34,11 @@ const runTier = async (frequency, label) => {
   for (const [userId, userItems] of Object.entries(byUser)) {
     try {
       const user = await User.findById(userId);
-      if (user) await sendDigestEmail(user, userItems, label);
+      // Deactivated: no email, the items below are dropped
+      if (user && user.isActive !== false) {
+        const toSend = await withEmailOn(userId, userItems);
+        if (toSend.length) await sendDigestEmail(user, toSend, label);
+      }
       await NotificationDigestQueueItem.updateMany(
         { _id: { $in: userItems.map((i) => i._id) } },
         { sentInDigestAt: new Date() },

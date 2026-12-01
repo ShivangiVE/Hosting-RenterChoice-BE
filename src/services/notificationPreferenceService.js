@@ -13,16 +13,36 @@ const categoriesForRole = (role) =>
   );
 
 const getPreferences = async (userId) => {
-  let pref = await NotificationPreference.findOne({ user: userId });
-  if (!pref)
-    pref = await NotificationPreference.create({
-      user: userId,
-      categories: {},
-    });
-  return pref;
+  const pref = await NotificationPreference.findOne({ user: userId });
+  if (pref) return pref;
+
+  // Upsert: two first reads at the same time must not fail on the unique user
+  try {
+    return await NotificationPreference.findOneAndUpdate(
+      { user: userId },
+      { $setOnInsert: { categories: {} } },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    );
+  } catch (err) {
+    // Two upserts can still collide: the other one has created it
+    if (err.code !== 11000) throw err;
+    return NotificationPreference.findOne({ user: userId });
+  }
 };
 
 const updatePreferences = async (userId, categoryUpdates) => {
+  if (
+    !categoryUpdates ||
+    typeof categoryUpdates !== "object" ||
+    Array.isArray(categoryUpdates)
+  ) {
+    const err = new Error(
+      "categories is required and must be an object keyed by category.",
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
   const pref = await getPreferences(userId);
 
   Object.entries(categoryUpdates).forEach(([key, val]) => {

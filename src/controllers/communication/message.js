@@ -5,6 +5,7 @@ const { canSendMessage } = require("../../domain/chatPolicy");
 const WorkOrder = require("../../models/WorkOrder");
 const User = require("../../models/User");
 const {
+  isOwnerChat,
   isParticipant: isConversationParticipant,
   isConversationInScope,
 } = require("../../utils/conversationAccess");
@@ -41,6 +42,14 @@ exports.sendMessage = async (req, res) => {
 
     if (!(await isConversationInScope(sender, conversation))) {
       return res.status(404).json({ message: "Conversation not found" });
+    }
+
+    // Owner chats have their own endpoint (limits, unread, notifications)
+    if (isOwnerChat(conversation)) {
+      return res.status(400).json({
+        code: "USE_OWNER_CHAT_API",
+        message: "Messages in this chat can't be sent here.",
+      });
     }
 
     //  If admin is joining for first time, add them to participants

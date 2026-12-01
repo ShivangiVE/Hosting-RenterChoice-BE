@@ -8,8 +8,10 @@ const FREQUENCY_ENUM = ["immediately", "every3days", "daily", "weekly"];
 
 const categoryPrefSchema = new mongoose.Schema(
   {
-    emailEnabled: { type: Boolean, default: true },
+    // Same defaults as notificationPreferenceService: only email is opt-in
+    emailEnabled: { type: Boolean, default: false },
     inAppEnabled: { type: Boolean, default: true },
+    pushEnabled: { type: Boolean, default: true },
 
     appFrequency: {
       type: String,
