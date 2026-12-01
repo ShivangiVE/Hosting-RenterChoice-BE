@@ -1387,11 +1387,13 @@ exports.getOwnerDocuments = async (req, res) => {
       });
     }
 
+    // The building decides when there is one, otherwise the portfolio
+    // (same rule as ownerCanAccessDocument)
     const scope = {
       publishedToOwner: true,
       $or: [
-        { portfolio: { $in: portfolioIds } },
         { building: { $in: buildingIds } },
+        { building: null, portfolio: { $in: portfolioIds } },
       ],
     };
     const filter = { ...scope };
@@ -1404,7 +1406,10 @@ exports.getOwnerDocuments = async (req, res) => {
         .filter((b) => String(b.ownerPortfolioId) === pid)
         .map((b) => b._id);
       filter.$or = inScope
-        ? [{ portfolio: pid }, { building: { $in: pBuildingIds } }]
+        ? [
+            { building: { $in: pBuildingIds } },
+            { building: null, portfolio: pid },
+          ]
         : [{ _id: null }]; // not theirs → nothing
     }
 
@@ -1480,9 +1485,15 @@ exports.getOwnerDocuments = async (req, res) => {
     return sendSuccess(res, "Documents fetched successfully", {
       documents: documents.map((d) => ({
         ...d,
+        // A tag outside the owner's scope (deactivated portfolio) is never named
+        portfolio: portfolioIds.some(
+          (id) => String(id) === String(d.portfolio?._id),
+        )
+          ? d.portfolio
+          : null,
         portfolioId:
-          d.portfolio?._id ||
           buildingPortfolio.get(String(d.building?._id)) ||
+          d.portfolio?._id ||
           null,
       })),
       total,

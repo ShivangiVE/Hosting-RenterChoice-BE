@@ -6,15 +6,48 @@ const WorkOrder = require("./src/models/WorkOrder");
 const { canSendMessage } = require("./src/domain/chatPolicy");
 const allowedOrigins = require("./src/config/corsOrigins");
 const {
+  ACCOUNT_DEACTIVATED,
   PASSWORD_RESET_REQUIRED,
+  SESSION_REVOKED_CODE,
   getStaleTokenError,
+  isAccountDeactivated,
   isTokenIssuedBeforePasswordReset,
+  isTokenIssuedBeforeRevocation,
 } = require("./src/utils/forceReset/sessionCheck");
 const { registerAuditRoomHandlers } = require("./src/sockets/auditRooms");
+const { toObjectIdString } = require("./src/services/audit/auditScope");
+const {
+  isParticipant,
+  isConversationInScope,
+  conversationScopeFilter,
+  canJoinWorkOrderRoom,
+  canJoinConversation,
+} = require("./src/utils/conversationAccess");
 
 let io;
 
 const onlineUsers = new Map();
+
+// Joins "<prefix>:<id>" only when canJoin(user, id) allows it. A refused join is
+// silent (optional ack { ok: false }, like join_audit). Already in the room →
+// no second check; refusals are never remembered.
+const guardedJoin = (socket, prefix, canJoin) => async (rawId, ack) => {
+  const reply = typeof ack === "function" ? ack : () => {};
+  try {
+    const id = toObjectIdString(rawId);
+    if (!id) return reply({ ok: false });
+
+    const room = `${prefix}:${id}`;
+    if (!socket.rooms.has(room) && !(await canJoin(socket.user, id))) {
+      return reply({ ok: false });
+    }
+    socket.join(room);
+    return reply({ ok: true, room });
+  } catch (err) {
+    console.error(`Socket join ${prefix} failed:`, err?.name);
+    return reply({ ok: false });
+  }
+};
 
 module.exports = {
   init: (server) => {
@@ -48,12 +81,20 @@ module.exports = {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
         const user = await User.findById(decoded.id).select(
-          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion passwordChangedAt",
+          "_id role preferredName profileImage internalWebSessionVersion externalWebSessionVersion passwordChangedAt isActive sessionsRevokedAt company",
         );
 
         if (!user) {
           const err = new Error("User not found");
           err.code = "USER_NOT_FOUND";
+          return next(err);
+        }
+
+        // ── Deactivated account (same rule as authMiddleware.protect) ────────
+        if (isAccountDeactivated(user)) {
+          const err = new Error("Account deactivated");
+          err.code = ACCOUNT_DEACTIVATED;
+          err.data = { code: ACCOUNT_DEACTIVATED };
           return next(err);
         }
 
@@ -68,6 +109,15 @@ module.exports = {
           err.code = code;
           // Socket.IO only sends message + data to the client
           err.data = { code };
+          return next(err);
+        }
+
+        // ── Sessions ended (same rule as authMiddleware.protect) ─────────────
+        // "Session expired" is the message clients already treat as SESSION_REPLACED
+        if (isTokenIssuedBeforeRevocation(decoded, user)) {
+          const err = new Error("Session expired");
+          err.code = SESSION_REVOKED_CODE;
+          err.data = { code: SESSION_REVOKED_CODE };
           return next(err);
         }
 
@@ -137,6 +187,7 @@ module.exports = {
         try {
           const userConversations = await Conversation.find({
             participants: socket.user._id,
+            ...(await conversationScopeFilter(socket.user)),
           }).select("_id type");
 
           userConversations.forEach((conv) => {
@@ -147,35 +198,40 @@ module.exports = {
             `User ${userId} joined ${userConversations.length} conversations`,
           );
         } catch (err) {
-          console.error("Error joining conversations:", err);
+          console.error("Error joining conversations:", err?.name);
         }
       })();
 
-      // JOIN WORK ORDER ROOM (Timeline updates)
-      socket.on("join_workorder", (workOrderId) => {
-        if (!workOrderId) return;
-        socket.join(`workorder:${workOrderId}`);
-      });
+      // JOIN WORK ORDER ROOM (Timeline updates) — same access as the HTTP timeline
+      socket.on(
+        "join_workorder",
+        guardedJoin(socket, "workorder", canJoinWorkOrderRoom),
+      );
 
       registerAuditRoomHandlers(socket);
 
-      // JOIN CONVERSATION ROOM
-      socket.on("join_conversation", (conversationId) => {
-        socket.join(`conversation:${conversationId}`);
-      });
+      // JOIN CONVERSATION ROOM — participants only
+      socket.on(
+        "join_conversation",
+        guardedJoin(socket, "conversation", canJoinConversation),
+      );
 
       // SEND MESSAGE
-      socket.on("send_message", async ({ conversationId, text }) => {
+      socket.on("send_message", async (payload) => {
         try {
+          const { text } = payload || {};
+          const conversationId = toObjectIdString(payload?.conversationId);
           const sender = socket.user;
 
-          if (!text || !text.trim()) {
+          if (typeof text !== "string" || !text.trim()) {
             return socket.emit("chat_error", {
               message: "Message cannot be empty",
             });
           }
 
-          const convo = await Conversation.findById(conversationId);
+          const convo = conversationId
+            ? await Conversation.findById(conversationId)
+            : null;
 
           if (!convo) {
             return socket.emit("chat_error", {
@@ -184,9 +240,15 @@ module.exports = {
           }
 
           // Ensure sender is participant
-          if (!convo.participants.includes(sender._id)) {
+          if (!isParticipant(convo, sender._id)) {
             return socket.emit("chat_error", {
               message: "Unauthorized",
+            });
+          }
+
+          if (!(await isConversationInScope(sender, convo))) {
+            return socket.emit("chat_error", {
+              message: "Conversation not found",
             });
           }
 
@@ -239,16 +301,18 @@ module.exports = {
           // Emit to ALL participants in the conversation room
           io.to(`conversation:${conversationId}`).emit("new_message", msg);
         } catch (err) {
-          console.error("Socket send_message error:", err);
+          console.error("Socket send_message error:", err?.name); // never the text
           socket.emit("chat_error", {
             message: "Failed to send message",
           });
         }
       });
 
-      // TYPING INDICATOR
+      // TYPING INDICATOR — only into a conversation this socket has joined
       socket.on("typing", (conversationId) => {
-        socket.to(`conversation:${conversationId}`).emit("typing", {
+        const id = toObjectIdString(conversationId);
+        if (!id || !socket.rooms.has(`conversation:${id}`)) return;
+        socket.to(`conversation:${id}`).emit("typing", {
           userId: socket.user._id,
           role: socket.user.role,
         });

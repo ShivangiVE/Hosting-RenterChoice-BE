@@ -4,6 +4,10 @@ const { getIO } = require("../../../socket");
 const { canSendMessage } = require("../../domain/chatPolicy");
 const WorkOrder = require("../../models/WorkOrder");
 const User = require("../../models/User");
+const {
+  isParticipant: isConversationParticipant,
+  isConversationInScope,
+} = require("../../utils/conversationAccess");
 
 /**
  * SEND MESSAGE (HTTP)
@@ -26,15 +30,17 @@ exports.sendMessage = async (req, res) => {
     }
 
     // Proper ObjectId comparison
-    const isParticipant = conversation.participants.some(
-      (participantId) => participantId.toString() === sender._id.toString(),
-    );
+    const isParticipant = isConversationParticipant(conversation, sender._id);
 
     //  Admin bypass option (Optional - remove if you don't want this)
-    const isAdmin = sender.role === "Admin" || sender.role === "OfficeAdmin";
+    const isAdmin = sender.role === "Admin";
 
     if (!isParticipant && !isAdmin) {
       return res.status(403).json({ message: "Unauthorized" });
+    }
+
+    if (!(await isConversationInScope(sender, conversation))) {
+      return res.status(404).json({ message: "Conversation not found" });
     }
 
     //  If admin is joining for first time, add them to participants
@@ -96,7 +102,7 @@ exports.sendMessage = async (req, res) => {
       message,
     });
   } catch (err) {
-    console.error("Send message error:", err);
+    console.error("Send message error:", err?.name); // never the message text
     res.status(500).json({ message: "Failed to send message" });
   }
 };

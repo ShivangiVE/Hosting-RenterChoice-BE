@@ -8,6 +8,7 @@ const { INTERNAL_ROLES } = require("../../constants/roles");
 const generateToken = require("../../utils/generateToken");
 const { sendPasswordChangedEmail } = require("../../services/emailService");
 const {
+  ACCOUNT_DEACTIVATED,
   PASSWORD_RESET_REQUIRED,
   PASSWORD_RESET_REQUIRED_MSG,
 } = require("../../utils/forceReset/sessionCheck");
@@ -36,6 +37,7 @@ exports.loginInternal = async (req, res, next) => {
         res,
         "Your account has been deactivated. Please contact your administrator.",
         403,
+        { code: ACCOUNT_DEACTIVATED },
       );
     }
 

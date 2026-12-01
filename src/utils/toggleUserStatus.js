@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const User = require("../models/User");
 const UserStatusLog = require("../models/UserStatusLog");
 const { sendSuccess, sendError } = require("./response");
+const endUserSessions = require("./endUserSessions");
 
 /**
  * Activate / deactivate a user (shared by Master Admin + My Team).
@@ -70,6 +71,14 @@ exports.toggleUserStatus = async (req, res, options = {}) => {
 
     // 6. Already in the requested state → nothing to do (no log, no session kill)
     if (newStatus === previousStatus) {
+      // Switched off by a team / brokerage, now also by hand → the manual
+      // deactivate sticks (a later reactivation must not touch it)
+      if (!newStatus && targetUser.deactivatedVia) {
+        await User.updateOne(
+          { _id: targetUser._id, isActive: false },
+          { $set: { deactivatedVia: null } },
+        );
+      }
       return sendSuccess(
         res,
         `User is already ${newStatus ? "active" : "inactive"}`,
@@ -83,6 +92,8 @@ exports.toggleUserStatus = async (req, res, options = {}) => {
 
     // 7. Change status
     targetUser.isActive = newStatus;
+    // Set by hand now → a later team / brokerage reactivation must not touch it
+    targetUser.deactivatedVia = null;
 
     // 8. Invalidate sessions if deactivating
     if (!newStatus) {
@@ -91,6 +102,9 @@ exports.toggleUserStatus = async (req, res, options = {}) => {
     }
 
     await targetUser.save();
+
+    // All devices: tokens, push, live sockets (never throws)
+    if (!newStatus) await endUserSessions([targetUser._id]);
 
     // 9. Write audit log
     const action = newStatus ? "activated" : "deactivated";
