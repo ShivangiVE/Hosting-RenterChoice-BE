@@ -51,6 +51,7 @@ conversationSchema.index(
 );
 // Staff lists (portfolio / building details)
 conversationSchema.index({ portfolio: 1, lastMessageAt: -1 });
+conversationSchema.index({ portfolio: 1, building: 1, lastMessageAt: -1, _id: -1 });
 conversationSchema.index({ building: 1, lastMessageAt: -1 });
 
 module.exports = mongoose.model("Conversation", conversationSchema);

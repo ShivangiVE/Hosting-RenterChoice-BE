@@ -186,41 +186,28 @@ exports.listForOwner = async (user, query) =>
     query,
   );
 
-const unitIdsOf = async (buildingIds) =>
-  buildingIds.length
-    ? Building.find({ parentBuilding: { $in: buildingIds } }).distinct("_id")
-    : [];
+/** Staff (scope already checked): portfolio-level chats only */
+exports.listForPortfolio = async (portfolioId, query) =>
+  listChats(
+    { owner: { $ne: null }, portfolio: portfolioId, building: null },
+    "staff",
+    query,
+  );
 
-/** Staff (scope already checked): portfolio chats + its buildings' and units' */
-exports.listForPortfolio = async (portfolioId, query) => {
-  const buildingIds = await Building.find({
-    portfolio: portfolioId,
-    parentBuilding: null,
+/**
+ * Staff (scope already checked): a building's chats + its units'.
+ * A unit has no units of its own, so it lists only its own chats.
+ */
+exports.listForBuilding = async (buildingId, query) => {
+  const unitIds = await Building.find({
+    parentBuilding: buildingId,
   }).distinct("_id");
-  const unitIds = await unitIdsOf(buildingIds);
   return listChats(
-    {
-      owner: { $ne: null },
-      $or: [
-        { building: null, portfolio: portfolioId },
-        { building: { $in: [...buildingIds, ...unitIds] } },
-      ],
-    },
+    { owner: { $ne: null }, building: { $in: [buildingId, ...unitIds] } },
     "staff",
     query,
   );
 };
-
-/** Staff (scope already checked): this building + its units */
-exports.listForBuilding = async (buildingId, query) =>
-  listChats(
-    {
-      owner: { $ne: null },
-      building: { $in: [buildingId, ...(await unitIdsOf([buildingId]))] },
-    },
-    "staff",
-    query,
-  );
 
 exports.getChat = async (user, id) => {
   const base = await loadChat(user, id);
