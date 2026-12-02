@@ -2,6 +2,7 @@ const InspectionForm = require("../../models/InspectionForm");
 const MarketingForm = require("../../models/MarketingForm");
 const FormTemplate = require("../../models/FormTemplate");
 const { sendSuccess, sendError } = require("../../utils/response");
+const { ensureBuildingInScope } = require("../../utils/buildingScope");
 
 const validateAgainstTemplate = (template, formData) => {
   const errors = [];
@@ -87,6 +88,14 @@ exports.createInspectionForm = async (req, res) => {
       return sendError(res, "Inspection form template not found", 404);
 
     const { buildingId, ...formData } = req.body;
+    // Same scope as PUT /building/:id/inspection (400 bad id, 404 out of scope)
+    if (
+      buildingId &&
+      !(await ensureBuildingInScope(req, res, buildingId, {
+        allowClerkAssigned: true,
+      }))
+    )
+      return;
     const errors = validateAgainstTemplate(template, formData);
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
@@ -213,6 +222,14 @@ exports.createMarketingForm = async (req, res) => {
       return sendError(res, "Marketing form template not found", 404);
 
     const { buildingId, ...formData } = req.body;
+    // Same scope as PUT /building/:id/marketing (400 bad id, 404 out of scope)
+    if (
+      buildingId &&
+      !(await ensureBuildingInScope(req, res, buildingId, {
+        allowClerkAssigned: true,
+      }))
+    )
+      return;
     const errors = validateAgainstTemplate(template, formData);
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
