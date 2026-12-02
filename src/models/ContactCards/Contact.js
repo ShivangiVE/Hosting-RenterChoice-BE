@@ -85,7 +85,11 @@ const contactSchema = new mongoose.Schema(
     /* ================= OWNER ================= */
 
     ownerInfo: {
-      preferredCommunication: String,
+      // "WhatsApp" kept only for existing data (FE shows it as "Text")
+      preferredCommunication: {
+        type: String,
+        enum: ["Email", "Phone", "Text", "WhatsApp"],
+      },
 
       insurance: {
         hasInsurance: Boolean,

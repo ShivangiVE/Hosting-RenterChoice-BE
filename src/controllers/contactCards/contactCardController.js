@@ -39,6 +39,16 @@ exports.createContact = async (req, res) => {
   try {
     const payload = pick(req.body, CONTACT_FIELDS);
 
+    // Empty "Preferred Method" selection → not set (passes the enum)
+    if (
+      payload.ownerInfo &&
+      typeof payload.ownerInfo === "object" &&
+      !String(payload.ownerInfo.preferredCommunication ?? "").trim()
+    ) {
+      payload.ownerInfo = { ...payload.ownerInfo };
+      delete payload.ownerInfo.preferredCommunication;
+    }
+
     if (!payload.preferredName?.trim()) {
       return sendError(res, "Preferred name is required", 400);
     }
