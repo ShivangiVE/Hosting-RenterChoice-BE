@@ -139,6 +139,62 @@ const normalizeBoolean = (val) => {
   return false;
 };
 
+// ── Building type (top-level buildings only; units keep today's rules) ──
+const BUILDING_TYPES = ["single_family", "multi_family"];
+const TYPE_MISMATCH = "Building type and multi-unit don't match";
+// Core fields that don't apply to a type: never saved for it (stored values
+// stay). Every other key, template answers included, passes through.
+const CORE_FIELDS_NOT_FOR_TYPE = { single_family: [], multi_family: ["isCondo"] };
+
+const isBlankValue = (v) => v === undefined || v === null || v === "";
+const contradictsType = (type, isMultiUnit) =>
+  !isBlankValue(isMultiUnit) &&
+  normalizeBoolean(isMultiUnit) !== (type === "multi_family");
+
+const dropCoreFieldsNotForType = (type, data) =>
+  (CORE_FIELDS_NOT_FOR_TYPE[type] || []).forEach((key) => delete data[key]);
+
+/**
+ * Edit of a top-level building → error message or null. isMultiUnit follows
+ * the type only when the type changes, so a stored mismatch stays as it is on
+ * an unrelated edit. Mutates `data` (isMultiUnit set, fields dropped).
+ */
+async function checkBuildingTypeOnUpdate(building, data) {
+  const storedType = building.formData?.buildingType;
+  // An empty type (older buildings) is not a change
+  const typeChanged =
+    !isBlankValue(data.buildingType) && data.buildingType !== storedType;
+  if (typeChanged && !BUILDING_TYPES.includes(data.buildingType)) {
+    return "Invalid building type";
+  }
+  const type = typeChanged ? data.buildingType : storedType;
+
+  const multiChanged =
+    !isBlankValue(data.isMultiUnit) &&
+    normalizeBoolean(data.isMultiUnit) !== building.isMultiUnit;
+  if (
+    (typeChanged || multiChanged) &&
+    BUILDING_TYPES.includes(type) &&
+    contradictsType(type, data.isMultiUnit)
+  ) {
+    return TYPE_MISMATCH;
+  }
+
+  if (typeChanged) {
+    const nextIsMultiUnit = type === "multi_family";
+    if (
+      !nextIsMultiUnit &&
+      (await Building.exists({ parentBuilding: building._id }))
+    ) {
+      return "Remove or move this building's units first";
+    }
+    data.isMultiUnit = nextIsMultiUnit; // applied by the isMultiUnit step
+  }
+
+  dropCoreFieldsNotForType(type, data);
+  return null;
+}
+
 async function saveSubmission(formType, formData, userId) {
   if (formType === "building") {
     const { buildingAbbreviation, portfolio, isMultiUnit, ...restData } =
@@ -224,29 +280,25 @@ exports.createBuilding = async (req, res) => {
       if (check.error) return sendError(res, check.error, check.status);
     }
 
-    // CONDITIONAL VALIDATION: Only require buildingAbbreviation for multi_family
-    if (
-      formData.buildingType === "multi_family" &&
-      !formData.buildingAbbreviation
-    ) {
+    // Building type decides multi-unit; a contradicting isMultiUnit → 400
+    if (!BUILDING_TYPES.includes(formData.buildingType)) {
       return sendError(
         res,
-        "Building Abbreviation is required for Multi Family properties",
+        "Building type is required (Single family or Multi family)",
         400,
       );
+    }
+    if (contradictsType(formData.buildingType, formData.isMultiUnit)) {
+      return sendError(res, TYPE_MISMATCH, 400);
+    }
+    formData.isMultiUnit = formData.buildingType === "multi_family";
+
+    // Building Name/Number: required for both types on create
+    if (!String(formData.buildingAbbreviation ?? "").trim()) {
+      return sendError(res, "Building Name/Number is required", 400);
     }
 
-    if (
-      formData.isMultiUnit === undefined ||
-      formData.isMultiUnit === null ||
-      formData.isMultiUnit === ""
-    ) {
-      return sendError(
-        res,
-        "Please specify whether this is a Multi-Unit Building (Yes/No)",
-        400,
-      );
-    }
+    dropCoreFieldsNotForType(formData.buildingType, formData);
 
     const numberErrors = validateBuildingNumbers(formData);
     if (numberErrors.length)
@@ -619,6 +671,12 @@ exports.updateBuilding = async (req, res) => {
 
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
+
+    // Top-level buildings only: building type rules (unit saves unchanged)
+    if (!building.parentBuilding) {
+      const typeError = await checkBuildingTypeOnUpdate(building, formData);
+      if (typeError) return sendError(res, typeError, 400);
+    }
 
     // Track changes
     const changes = [];
