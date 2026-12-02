@@ -1113,7 +1113,7 @@ exports.updateBuildingMarketing = async (req, res) => {
           const InspectionRequest = require("../../models/InspectionRequest");
 
           const inspectionRequest = await InspectionRequest.findById(requestId);
-          if (inspectionRequest && inspectionRequest.status === "pending") {
+          if (inspectionRequest && ["pending", "scheduled"].includes(inspectionRequest.status)) {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
