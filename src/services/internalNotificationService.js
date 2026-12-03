@@ -21,11 +21,9 @@ exports.notifyInternalUsers = async ({
   const roles = config.roles;
 
   // ── Fetch target users ────────────────────────────────────────────────────
-  // Remove isActive filter — use your actual User model's status field,
-  // or omit it entirely and just filter by role
   const users = await User.find({
     role: { $in: roles },
-    // status: { $ne: "inactive" }, // ← uncomment and adjust if your model has this
+    isActive: { $ne: false },
   }).select("_id role");
 
   if (!users.length) {

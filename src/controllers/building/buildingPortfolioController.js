@@ -1113,7 +1113,7 @@ exports.updateBuildingMarketing = async (req, res) => {
           const InspectionRequest = require("../../models/InspectionRequest");
 
           const inspectionRequest = await InspectionRequest.findById(requestId);
-          if (inspectionRequest && inspectionRequest.status === "pending") {
+          if (inspectionRequest && ["pending", "scheduled"].includes(inspectionRequest.status)) {
             inspectionRequest.status = "completed";
             inspectionRequest.completeDate = new Date();
             await inspectionRequest.save();
@@ -1756,7 +1756,17 @@ exports.deletePortfolio = async (req, res) => {
     const portfolio = await Portfolio.findById(id);
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
 
+    const ownerIds = [...new Set((portfolio.owners || []).map(String))];
     await portfolio.deleteOne();
+
+    // Owners left with portfolios but none Active; never fails the delete
+    await invalidateSessionsForOwnersWithNoActivePortfolio(ownerIds).catch(
+      () =>
+        console.error(
+          "Ending owner sessions failed after portfolio delete:",
+          String(portfolio._id),
+        ),
+    );
     AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "deleted", actionDetails: `Portfolio ${portfolio.portfolioAbbreviation} deleted`, portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Portfolio deleted successfully");
@@ -2407,6 +2417,15 @@ exports.removeOwnerFromPortfolio = async (req, res) => {
     ).populate("owners", "preferredName email");
 
     if (!portfolio) return sendError(res, "Portfolio not found", 404);
+
+    // Owner left with portfolios but none Active; never fails the removal
+    await invalidateSessionsForOwnersWithNoActivePortfolio([ownerId]).catch(
+      () =>
+        console.error(
+          "Ending owner sessions failed after owner removal:",
+          String(portfolio._id),
+        ),
+    );
     AuditService.logActivity({ entityType: "portfolio", entityId: portfolio._id, action: "updated", actionDetails: `Owner removed from portfolio ${portfolio.portfolioAbbreviation}`, changes: [{ field: "owners", oldValue: [ownerId], newValue: null }], portfolioId: portfolio._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Owner removed from portfolio", { portfolio });

@@ -69,5 +69,6 @@ const invoiceSchema = new mongoose.Schema(
 
 invoiceSchema.index({ workOrder: 1 });
 invoiceSchema.index({ status: 1 });
+invoiceSchema.index({ fileUrl: 1 }); // file access: stored URL → record
 
 module.exports = mongoose.model("Invoice", invoiceSchema);

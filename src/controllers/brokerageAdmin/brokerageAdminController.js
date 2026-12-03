@@ -275,6 +275,13 @@ exports.impersonateOfficeAdmin = async (req, res) => {
     });
 
     if (!target) return sendError(res, "Office admin not found", 404);
+    if (target.isActive === false) {
+      return sendError(
+        res,
+        "This account is deactivated. Activate it before using Login As.",
+        403,
+      );
+    }
 
     const token = generateToken({
       user: target,

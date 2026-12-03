@@ -41,6 +41,7 @@ const WO_AUDIT_FIELDS = [
   "vendor",
   "assignedCompany",
   "fileUrl",
+  "attachments",
 ];
 
 const SA_AUDIT_FIELDS = [
@@ -55,6 +56,7 @@ const SA_AUDIT_FIELDS = [
   "vendor",
   "assignedCompany",
   "fileUrl",
+  "attachments",
 ];
 
 const IR_AUDIT_FIELDS = [

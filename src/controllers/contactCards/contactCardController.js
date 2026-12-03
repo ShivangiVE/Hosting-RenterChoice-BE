@@ -10,6 +10,7 @@ const { sendError, sendSuccess } = require("../../utils/response");
 const User = require("../../models/User");
 const { createOwnerUser } = require("../../utils/createOwnerUser");
 const { getContactCardScope } = require("../../utils/contactCardScope");
+const { deactivateCompanies } = require("../../utils/companyVendorCascade");
 
 const normalizeEmail = (e) =>
   String(e || "")
@@ -37,6 +38,16 @@ const pick = (obj = {}, keys) =>
 exports.createContact = async (req, res) => {
   try {
     const payload = pick(req.body, CONTACT_FIELDS);
+
+    // Empty "Preferred Method" selection → not set (passes the enum)
+    if (
+      payload.ownerInfo &&
+      typeof payload.ownerInfo === "object" &&
+      !String(payload.ownerInfo.preferredCommunication ?? "").trim()
+    ) {
+      payload.ownerInfo = { ...payload.ownerInfo };
+      delete payload.ownerInfo.preferredCommunication;
+    }
 
     if (!payload.preferredName?.trim()) {
       return sendError(res, "Preferred name is required", 400);
@@ -365,10 +376,8 @@ exports.bulkDeleteContacts = async (req, res) => {
         : null,
 
       companyIds.length
-        ? Company.updateMany(
-            { _id: { $in: companyIds }, ...(scope?.companyFilter || {}) },
-            { $set: { isActive: false, deactivatedAt: new Date() } },
-          )
+        ? // Their vendors are deactivated with them
+          deactivateCompanies(req, companyIds, scope?.companyFilter || {})
         : null,
     ]);
 

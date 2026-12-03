@@ -16,7 +16,10 @@ router.post("/profile", protect, upload.single("profileImage"), async (req, res)
       .lean();
 
     // Store in the same folder multer saved to (local or S3)
-    const profileImage = await uploadFile(req.file, "uploads/avatars");
+    const profileImage = await uploadFile(req.file, "uploads/avatars", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     // Update the current logged-in user's profileImage in the DB
     const updatedUser = await User.findByIdAndUpdate(

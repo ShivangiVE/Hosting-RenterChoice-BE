@@ -38,6 +38,8 @@ const {
   ensureRepairEntityAccess,
   canAccessLinkedRecord,
 } = require("../../utils/repairScope");
+const { toKey: toFileKey, signFileUrl } = require("../../utils/fileAccess");
+const { scanGate, sendScanBlock } = require("../../utils/malwareScan");
 
 const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
 const isInternalUser = (user) => !EXTERNAL_ROLES.includes(user.role);
@@ -62,6 +64,7 @@ const {
 
 // Upload multiple documents
 exports.uploadDocuments = async (req, res) => {
+  let unsavedUrl = null;
   try {
     if (!req.files || req.files.length === 0) {
       return sendError(res, "No files uploaded", 400);
@@ -195,21 +198,21 @@ exports.uploadDocuments = async (req, res) => {
 
       // Validate category if provided
       if (!metadata.category) {
-        req.files.forEach((file) => {
-          fs.unlinkSync(file.path);
-        });
+        removeTempFiles(req.files);
         return sendError(res, "Category is required", 400);
       }
 
       const categoryExists = await NoteCategory.findById(metadata.category);
       if (!categoryExists) {
-        req.files.forEach((file) => {
-          fs.unlinkSync(file.path);
-        });
+        removeTempFiles(req.files);
         return sendError(res, "Category not found", 404);
       }
 
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       const document = await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -228,6 +231,8 @@ exports.uploadDocuments = async (req, res) => {
         sourceId: sourceId || undefined,
         uploadedBy: req.user._id,
       });
+
+      unsavedUrl = null;
 
       await document.populate([
         { path: "category", select: "name" },
@@ -249,21 +254,15 @@ exports.uploadDocuments = async (req, res) => {
   } catch (err) {
     console.error("Error uploading documents:", err);
     // Clean up uploaded files on error
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {
-          console.error("Error deleting file:", unlinkErr);
-        }
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
     return sendError(res, err.message || "Failed to upload documents", 500);
   }
 };
 
 // Upload documents by Vendor for a specific Work Order
 exports.vendorUploadDocuments = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const { workOrderId } = req.params;
     const vendorId = req.user._id;
@@ -362,7 +361,11 @@ exports.vendorUploadDocuments = async (req, res) => {
       const metadata = documentsMetadata[i] || {};
 
       // Upload file to storage (S3/local)
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       // Create document with auto category: Vendor
       const document = await Document.create({
@@ -380,6 +383,8 @@ exports.vendorUploadDocuments = async (req, res) => {
         portfolio: null,
         uploadedBy: vendorId,
       });
+
+      unsavedUrl = null;
 
       await document.populate([
         { path: "category", select: "name" },
@@ -403,13 +408,8 @@ exports.vendorUploadDocuments = async (req, res) => {
   } catch (err) {
     console.error("Error uploading vendor documents:", err);
 
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {}
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
 
     return sendError(
       res,
@@ -421,6 +421,7 @@ exports.vendorUploadDocuments = async (req, res) => {
 
 // Generic: Upload documents by Vendor for any registered entity type
 exports.vendorUploadDocumentsForEntity = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const { entityType, entityId } = req.params;
     const vendorId = req.user._id;
@@ -518,7 +519,11 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
       const file = req.files[i];
       const metadata = documentsMetadata[i] || {};
 
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       const document = await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -537,6 +542,8 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
         portfolio: null,
         uploadedBy: vendorId,
       });
+
+      unsavedUrl = null;
 
       await document.populate([
         { path: "category", select: "name" },
@@ -558,13 +565,8 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
   } catch (err) {
     console.error("Error uploading vendor documents:", err);
 
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {}
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
 
     return sendError(
       res,
@@ -1142,7 +1144,21 @@ exports.getDocumentViewUrl = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
-    const url = await getFileViewUrl(document.fileUrl);
+    // Virus scan (after the access check)
+    const gate = await scanGate(document.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
+
+    // Short-lived signed link (local: /api/files/raw, S3: presigned with
+    // type + disposition). A legacy full S3 URL keeps the old signer.
+    const key = toFileKey(document.fileUrl);
+    const url = key
+      ? (
+          await signFileUrl(key, {
+            name: document.fileName,
+            mimeType: document.mimeType,
+          })
+        ).url
+      : await getFileViewUrl(document.fileUrl);
 
     return sendSuccess(res, "Document view URL generated", {
       url,
@@ -1193,6 +1209,10 @@ exports.downloadDocument = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
+    // Virus scan (after the access check)
+    const gate = await scanGate(document.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
+
     if (!fileExists(document.fileUrl)) {
       return sendError(res, "File not found on server", 404);
     }
@@ -1205,6 +1225,7 @@ exports.downloadDocument = async (req, res) => {
       "Content-Disposition",
       `attachment; filename="${encodeURIComponent(document.fileName)}"`,
     );
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Transfer-Encoding", "binary");
     res.setHeader("Accept-Ranges", "bytes");
 
@@ -1366,11 +1387,13 @@ exports.getOwnerDocuments = async (req, res) => {
       });
     }
 
+    // The building decides when there is one, otherwise the portfolio
+    // (same rule as ownerCanAccessDocument)
     const scope = {
       publishedToOwner: true,
       $or: [
-        { portfolio: { $in: portfolioIds } },
         { building: { $in: buildingIds } },
+        { building: null, portfolio: { $in: portfolioIds } },
       ],
     };
     const filter = { ...scope };
@@ -1383,7 +1406,10 @@ exports.getOwnerDocuments = async (req, res) => {
         .filter((b) => String(b.ownerPortfolioId) === pid)
         .map((b) => b._id);
       filter.$or = inScope
-        ? [{ portfolio: pid }, { building: { $in: pBuildingIds } }]
+        ? [
+            { building: { $in: pBuildingIds } },
+            { building: null, portfolio: pid },
+          ]
         : [{ _id: null }]; // not theirs → nothing
     }
 
@@ -1459,9 +1485,15 @@ exports.getOwnerDocuments = async (req, res) => {
     return sendSuccess(res, "Documents fetched successfully", {
       documents: documents.map((d) => ({
         ...d,
+        // A tag outside the owner's scope (deactivated portfolio) is never named
+        portfolio: portfolioIds.some(
+          (id) => String(id) === String(d.portfolio?._id),
+        )
+          ? d.portfolio
+          : null,
         portfolioId:
-          d.portfolio?._id ||
           buildingPortfolio.get(String(d.building?._id)) ||
+          d.portfolio?._id ||
           null,
       })),
       total,
@@ -1590,7 +1622,12 @@ exports.ownerUploadDocuments = async (req, res) => {
 
     // Store every file first; if anything fails, the catch removes them all
     for (const file of files) {
-      storedUrls.push(await uploadFile(file, "uploads/documents"));
+      storedUrls.push(
+        await uploadFile(file, "uploads/documents", {
+          uploadedBy: req.user._id,
+          actorId: req.impersonatedBy || req.user._id,
+        }),
+      );
     }
 
     const now = new Date();

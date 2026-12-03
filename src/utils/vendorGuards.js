@@ -40,6 +40,53 @@ exports.vendorCanAccessServiceAgreement = (serviceAgreement, user) => {
   );
 };
 
+/**
+ * Vendor may see this record's attachments (narrower than the access rules
+ * above, which keep covering the record itself, notes and documents).
+ *   assigned vendor           their response is pending or accepted
+ *                             (incl. in progress / completed / closed)
+ *   invited vendor (pool)     own entry pending and nobody has claimed it
+ * Everyone else is denied: declined, expired, superseded, never invited,
+ * reassigned. Security deposit work orders are never shown to vendors.
+ * type: "workOrder" | "serviceAgreement". Needs vendor, vendorResponse,
+ * vendorResponses (and workOrderType); works with populated or plain ids.
+ */
+const vendorCanViewAttachments = (user, record, type) => {
+  if (!user || !record) return false;
+  if (type !== "workOrder" && type !== "serviceAgreement") return false;
+  if (type === "workOrder" && record.workOrderType === "securityDeposit") {
+    return false;
+  }
+
+  // Claimed or direct: only the assigned vendor. A missing response is the
+  // schema default ("pending") — lean / aggregate reads don't apply defaults.
+  if (record.vendor) {
+    return (
+      sameId(record.vendor, user._id) &&
+      ["pending", "accepted"].includes(record.vendorResponse ?? "pending")
+    );
+  }
+
+  return Boolean(
+    record.vendorResponses?.some(
+      (r) =>
+        sameId(r.user, user._id) && (r.response ?? "pending") === "pending",
+    ),
+  );
+};
+exports.vendorCanViewAttachments = vendorCanViewAttachments;
+
+/**
+ * Response shape: the record unchanged, or — for a vendor who may not see its
+ * attachments — a plain copy that looks like a record without files.
+ */
+exports.withVendorAttachmentAccess = (user, record, type) => {
+  if (!record || user?.role !== "Vendor") return record;
+  if (vendorCanViewAttachments(user, record, type)) return record;
+  const plain = typeof record.toJSON === "function" ? record.toJSON() : record;
+  return { ...plain, attachments: [], fileUrl: null };
+};
+
 exports.assertVendorCanAccessDocument = async (document, userId) => {
   const isOwner = document.uploadedBy?.toString() === userId.toString();
 

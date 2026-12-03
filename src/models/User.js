@@ -108,11 +108,10 @@ const userSchema = new mongoose.Schema(
     },
     ownerInviteSentAt: { type: Date, default: null },
 
-    // Brokerage/Team whose deactivation switched this user off (null = not cascaded).
-    // Reactivating that brokerage/team re-activates only these users.
+    // Brokerage / Team, or Company (vendors), whose deactivation switched this
+    // user off (null = not cascaded). Reactivating it re-activates only these users.
     deactivatedVia: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Team",
       default: null,
       index: true,
     },
@@ -189,6 +188,9 @@ const userSchema = new mongoose.Schema(
     // issued before it are rejected by protect + the socket handshake
     // (all platforms, incl. mobile)
     passwordChangedAt: { type: Date },
+    // Set by utils/endUserSessions: tokens issued before it are rejected by
+    // protect + the socket handshake (all platforms, incl. mobile)
+    sessionsRevokedAt: { type: Date, default: null },
     forceResetRun: { type: mongoose.Schema.Types.ObjectId, default: null },
 
     // Portfolio-deactivation "notify team admin" throttling (Owner login

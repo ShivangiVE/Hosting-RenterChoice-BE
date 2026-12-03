@@ -88,8 +88,9 @@ async function expireAcceptDeclineReminder(schedule) {
     const updated = await WorkOrder.findOneAndUpdate(
       {
         _id: schedule.entityId,
-        "vendorResponses.user": schedule.userId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: schedule.userId, response: "pending" },
+        },
       },
       {
         $set: {

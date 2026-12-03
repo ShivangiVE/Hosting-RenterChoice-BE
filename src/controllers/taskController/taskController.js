@@ -4,7 +4,18 @@ const User = require("../../models/User");
 const Category = require("../../models/repairCategories");
 const { sendSuccess, sendError } = require("../../utils/response");
 const Counter = require("../../utils/Counter");
-const { uploadFile, deleteFile } = require("../../utils/storageService");
+const {
+  withUploadCleanup,
+  finishAttachmentUpdate,
+} = require("../../utils/repairAttachments");
+const {
+  TASK_UPLOAD_FOLDER,
+  validateNewFiles,
+  prepareTaskAttachmentUpdate,
+  applyTaskAttachmentUpdate,
+  uploadNewFiles,
+  deleteTaskFiles,
+} = require("../../utils/taskAttachments");
 const Todo = require("../../models/tasks/Todo");
 const { createNotification } = require("../../services/notificationService");
 const { getIO } = require("../../../socket");
@@ -94,7 +105,7 @@ exports.getNextTaskNumber = async (req, res) => {
 };
 
 // CREATE Task
-exports.createTask = async (req, res) => {
+exports.createTask = withUploadCleanup(async (req, res) => {
   try {
     const { category, description, tags, assignedTo, dueDate, taskColor } =
       req.body;
@@ -143,29 +154,18 @@ exports.createTask = async (req, res) => {
       );
     }
 
+    const fileError = await validateNewFiles(req);
+    if (fileError) return sendError(res, fileError, 400);
+
     // Valid → now safe to upload files
-    const attachments = [];
-    if (req.files?.length) {
-      for (const file of req.files) {
-        const fileUrl = await uploadFile(file, "uploads/Repair/tasks");
-        attachments.push({
-          fileName: file.originalname,
-          fileUrl,
-          fileType: file.mimetype.startsWith("image")
-            ? "image"
-            : file.mimetype.startsWith("video")
-              ? "video"
-              : "document",
-        });
-      }
-    }
-    task.attachments = attachments;
+    task.attachments = await uploadNewFiles(req, TASK_UPLOAD_FOLDER);
 
   
     const sequence = await getNextSequence("task");
     task.taskNumber = formatSequence("TASK", sequence);
 
     await task.save();
+    req.repairUploadsCommitted = true;
     auditTask(req, task, "created", `${taskLabel(task)} created`);
 
     sendSuccess(res, "Task created successfully", { task }, 201);
@@ -198,7 +198,7 @@ exports.createTask = async (req, res) => {
   } catch (err) {
     return sendError(res, err.message || "Failed to create task", 500);
   }
-};
+});
 
 // GET All Tasks
 exports.getTasks = async (req, res) => {
@@ -393,17 +393,14 @@ exports.getTaskDetails = async (req, res) => {
 };
 
 // UPDATE Task
-exports.updateTask = async (req, res) => {
+exports.updateTask = withUploadCleanup(async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!(await ensureTaskInScope(req, res, id))) return;
 
-    // Whitelist: only the editable fields (+ the attachments keep-list)
-    const updateData = pickFields(req.body, [
-      ...TASK_EDITABLE_FIELDS,
-      "existingAttachments",
-    ]);
+    // Whitelist: only the editable fields (attachments are handled below)
+    const updateData = pickFields(req.body, TASK_EDITABLE_FIELDS);
     if (updateData.tags !== undefined) {
       updateData.tags = cleanTags(updateData.tags);
     }
@@ -450,67 +447,40 @@ exports.updateTask = async (req, res) => {
       return sendError(res, "Task not found", 404);
     }
 
-    // Handle file attachments
-    let attachments = [];
-
-    // Handle existing attachments - only keep those specified
-    if (
-      updateData.existingAttachments &&
-      Array.isArray(updateData.existingAttachments)
-    ) {
-      // Filter existing attachments to keep only those in existingAttachments array
-      attachments = existingTask.attachments.filter((att) =>
-        updateData.existingAttachments.includes(att.fileUrl),
+    // Attachments: validate first, upload, save; removed files are deleted
+    // only after the save
+    const attachmentPlan = await prepareTaskAttachmentUpdate(existingTask, req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+    if (attachmentPlan.changed) {
+      updateData.attachments = await applyTaskAttachmentUpdate(
+        req,
+        attachmentPlan,
+        TASK_UPLOAD_FOLDER,
       );
     }
 
-    // Add new uploaded files
-    if (req.files && req.files.length > 0) {
-      for (const file of req.files) {
-        const fileUrl = await uploadFile(file, "uploads/Repair/tasks");
-        attachments.push({
-          fileName: file.originalname,
-          fileUrl,
-          fileType: file.mimetype.startsWith("image")
-            ? "image"
-            : file.mimetype.startsWith("video")
-              ? "video"
-              : "document",
-        });
-      }
-    }
+    const task = await Task.findByIdAndUpdate(id, updateData, { new: true });
+    await finishAttachmentUpdate(req, attachmentPlan, !!task);
+    if (!task) return sendError(res, "Task not found", 404);
 
-    const removed = existingTask.attachments.filter(
-      (att) => !attachments.some((a) => a.fileUrl === att.fileUrl),
-    );
-    for (const r of removed) {
-      await deleteFile(r.fileUrl);
-    }
-
-    // Update the attachments
-    updateData.attachments = attachments;
-
-    // Remove existingAttachments from updateData as it's not a schema field
-    delete updateData.existingAttachments;
-
-    const task = await Task.findByIdAndUpdate(id, updateData, { new: true })
-      .populate("category", "name")
-      .populate("assignedTo", "preferredName email")
-      .populate("createdBy", "preferredName email");
+    // Populated after the commit: a populate failure can't undo saved files
+    await task.populate([
+      { path: "category", select: "name" },
+      { path: "assignedTo", select: "preferredName email" },
+      { path: "createdBy", select: "preferredName email" },
+    ]);
 
     // Audit: only fields that actually changed; reassignment → "assigned"
-    if (task) {
-      const changes = diffFields(existingTask, task, TASK_AUDIT_FIELDS);
-      if (changes.length) {
-        const reassigned = changes.some((c) => c.field === "assignedTo");
-        auditTask(
-          req,
-          task,
-          reassigned ? "assigned" : "updated",
-          `${taskLabel(task)} ${reassigned ? "reassigned" : "updated"}`,
-          changes,
-        );
-      }
+    const changes = diffFields(existingTask, task, TASK_AUDIT_FIELDS);
+    if (changes.length) {
+      const reassigned = changes.some((c) => c.field === "assignedTo");
+      auditTask(
+        req,
+        task,
+        reassigned ? "assigned" : "updated",
+        `${taskLabel(task)} ${reassigned ? "reassigned" : "updated"}`,
+        changes,
+      );
     }
 
     sendSuccess(res, "Task updated successfully", { task });
@@ -547,7 +517,7 @@ exports.updateTask = async (req, res) => {
     console.error("Update task error:", err);
     return sendError(res, err.message || "Failed to update task", 500);
   }
-};
+});
 
 // CLOSE Task
 exports.closeTask = async (req, res) => {
@@ -727,13 +697,9 @@ exports.deleteTask = async (req, res) => {
       return sendError(res, "You are not authorized to delete this task", 403);
     }
 
-    // Delete task
-
-    for (const att of task.attachments) {
-      await deleteFile(att.fileUrl);
-    }
-
-    await Task.findByIdAndDelete(id);
+    // Delete the record first, then its files
+    const deleted = await Task.findByIdAndDelete(id);
+    await deleteTaskFiles(deleted);
     auditTask(req, task, "deleted", `${taskLabel(task)} deleted`);
     return sendSuccess(res, "Task deleted successfully");
   } catch (err) {
@@ -768,11 +734,9 @@ exports.bulkDeleteTasks = async (req, res) => {
         continue;
       }
 
-      for (const att of task.attachments) {
-        await deleteFile(att.fileUrl);
-      }
-
-      await Task.findByIdAndDelete(task._id);
+      // Record first, then its files
+      const deleted = await Task.findByIdAndDelete(task._id);
+      await deleteTaskFiles(deleted);
       auditEntries.push(
         taskAuditEntry(req, task, "deleted", `${taskLabel(task)} deleted (bulk)`),
       );

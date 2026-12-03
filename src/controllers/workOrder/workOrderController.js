@@ -20,14 +20,30 @@ const {
 const { TYPE_MAP, normalize } = require("../../utils/inspectionType");
 const { escapeRegex, toSearchRegex } = require("../../utils/stringUtils");
 const { sendSuccess, sendError } = require("../../utils/response");
-const { uploadFile, deleteFile } = require("../../utils/storageService");
+const { uploadFile } = require("../../utils/storageService");
+const {
+  WO_UPLOAD_FOLDER,
+  SA_UPLOAD_FOLDER,
+  stripAttachmentFields,
+  prepareAttachmentCreate,
+  prepareAttachmentUpdate,
+  applyAttachmentCreate,
+  applyAttachmentUpdate,
+  finishAttachmentUpdate,
+  deleteStoredFiles,
+  withUploadCleanup,
+  withNormalizedAttachments,
+} = require("../../utils/repairAttachments");
 const { getIO } = require("../../../socket");
 const {
   createNotification,
   resolveNotificationsForEntity,
 } = require("../../services/notificationService");
 const { validateFutureOrTodayDate } = require("../../utils/dateValidator");
-const { assertVendorAccepted } = require("../../utils/vendorGuards");
+const {
+  assertVendorAccepted,
+  withVendorAttachmentAccess,
+} = require("../../utils/vendorGuards");
 const resolveTeamUserIds = require("../../utils/resolveTeamUserIds");
 const {
   scheduleReminder,
@@ -300,8 +316,12 @@ const addMonths = (date, months) => {
 const DEFAULT_LIMIT = 15;
 
 // Create Work Order
-exports.createWorkOrder = async (req, res) => {
+exports.createWorkOrder = withUploadCleanup(async (req, res) => {
   try {
+    // Attachments: count, size and content checks before anything else
+    const attachmentPlan = await prepareAttachmentCreate(req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+
     const {
       workOrderType,
       category,
@@ -389,15 +409,20 @@ exports.createWorkOrder = async (req, res) => {
         sequenceName: "workOrder",
         // Upload only once the work order is valid (no orphan files)
         afterValidate: async (doc) => {
-          if (req.file) {
-            doc.fileUrl = await uploadFile(req.file, "uploads/Repair/workOrders");
-          }
+          await applyAttachmentCreate(
+            req,
+            doc,
+            attachmentPlan.files,
+            WO_UPLOAD_FOLDER,
+          );
         },
         assignNumber: (doc, seq) => {
           doc.workOrderNumber = `WO #${seq.toString().padStart(4, "0")}`;
         },
       },
     );
+    // Saved: keep this first — later failures must never delete its files
+    req.repairUploadsCommitted = true;
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "created", actionDetails: `Work order ${workOrder.workOrderNumber} created (${workOrder.category}${assignmentType === "unassigned" ? ", unassigned" : ""})`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(res, "Work order created successfully", { workOrder }, 201);
@@ -416,7 +441,7 @@ exports.createWorkOrder = async (req, res) => {
     }
     return sendError(res, err.message || "Failed to create work order", 500);
   }
-};
+});
 
 // Shared fan-out notifier
 async function notifyVendorAssigned(workOrder, vendorIds) {
@@ -626,7 +651,7 @@ exports.getWorkOrders = async (req, res) => {
     const total = await WorkOrder.countDocuments(filter);
 
     return sendSuccess(res, "Work orders fetched successfully", {
-      workOrders,
+      workOrders: workOrders.map(withNormalizedAttachments),
       pagination: { current: page, pages: Math.ceil(total / limit), total },
     });
   } catch (err) {
@@ -657,8 +682,9 @@ exports.getVendorWorkOrders = async (req, res) => {
       $or: [
         { vendor: vendorId },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "pending",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "pending" },
+          },
         }, // company invite awaiting my response
       ],
     };
@@ -898,7 +924,11 @@ exports.getVendorWorkOrders = async (req, res) => {
         wo.status === "open" && !["Completed", "Declined"].includes(dyn);
 
       return {
-        ...applyUnitKeyAccess(wo.toObject()),
+        ...withVendorAttachmentAccess(
+          req.user,
+          applyUnitKeyAccess(wo.toObject()),
+          "workOrder",
+        ),
         canEditStatus: canEdit,
       };
     });
@@ -1053,11 +1083,13 @@ exports.getVendorEntities = async (req, res) => {
     }
 
     const formatted = populated.map((entity) => {
-      if (entity.entityType !== "WorkOrder") return entity;
+      if (entity.entityType !== "WorkOrder") {
+        return withVendorAttachmentAccess(req.user, entity, "serviceAgreement");
+      }
       const dyn = entity.dynamicStatus?.name || "";
       const canEditStatus =
         entity.status === "open" && !["Completed", "Declined"].includes(dyn);
-      return { ...applyUnitKeyAccess(entity), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
+      return { ...withVendorAttachmentAccess(req.user, applyUnitKeyAccess(entity), "workOrder"), category: categoryNameById.get(String(entity.category)) || entity.category, canEditStatus };
     });
 
     return sendSuccess(res, "Vendor entities fetched", {
@@ -1177,7 +1209,7 @@ exports.getWorkOrdersByBuilding = async (req, res) => {
     ]);
 
     return sendSuccess(res, "Work orders fetched successfully", {
-      workOrders,
+      workOrders: workOrders.map(withNormalizedAttachments),
       total,
       page: parseInt(page),
       pages: Math.ceil(total / limit),
@@ -1258,7 +1290,11 @@ exports.getWorkOrder = async (req, res) => {
     }
     const woObj =
       req.user.role === "Vendor"
-        ? applyUnitKeyAccess(workOrder.toObject())
+        ? withVendorAttachmentAccess(
+            req.user,
+            applyUnitKeyAccess(workOrder.toObject()),
+            "workOrder",
+          )
         : workOrder.toObject();
     const assignedToDisplay =
       woObj.assignedTo?.preferredName ||
@@ -1272,7 +1308,7 @@ exports.getWorkOrder = async (req, res) => {
 
     return sendSuccess(res, "Work order fetched successfully", {
       workOrder: {
-        ...woObj,
+        ...withNormalizedAttachments(woObj),
         categoryName,
         assignedToDisplay,
         canEditStatus: canEdit,
@@ -1334,10 +1370,11 @@ exports.getWorkOrderReassignSummary = async (req, res) => {
 };
 
 // Update Work Order
-exports.updateWorkOrder = async (req, res) => {
+exports.updateWorkOrder = withUploadCleanup(async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData = { ...req.body };
+    // Attachments / fileUrl only change through the attachment plan below
+    const updateData = stripAttachmentFields({ ...req.body });
 
     if (!(await ensureInScope(req, res, WO_GUARD, id))) return;
 
@@ -1352,18 +1389,17 @@ exports.updateWorkOrder = async (req, res) => {
     const location = await applyLocationUpdate(req, updateData, workOrder);
     if (!location.ok) return sendError(res, location.message, location.status);
 
-    if (req.body.removeExistingFile === "true" && workOrder.fileUrl) {
-      await deleteFile(workOrder.fileUrl);
-      updateData.fileUrl = null;
-    }
-
-    if (req.file) {
-      if (workOrder.fileUrl) await deleteFile(workOrder.fileUrl);
-      updateData.fileUrl = await uploadFile(
-        req.file,
-        "uploads/Repair/workOrders",
+    // Attachments: work out keep / remove / replace / add (no side effects yet)
+    const attachmentPlan = await prepareAttachmentUpdate(workOrder, req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+    // Uploads happen right before the save; removed files are deleted after it
+    const applyAttachments = async () => {
+      if (!attachmentPlan.changed) return;
+      Object.assign(
+        updateData,
+        await applyAttachmentUpdate(req, attachmentPlan, WO_UPLOAD_FOLDER),
       );
-    }
+    };
 
     if (updateData.dynamicStatus) {
       const statusExists = await WODynamicStatus.findById(
@@ -1448,12 +1484,14 @@ exports.updateWorkOrder = async (req, res) => {
       updateData.reassignedAt = new Date();
       updateData.reassignedBy = req.user._id;
 
+      await applyAttachments();
       const updated = await WorkOrder.findByIdAndUpdate(id, updateData, {
         new: true,
         runValidators: true,
       })
         .populate("dynamicStatus", "name description")
         .populate("assignedCompany", "companyName");
+      await finishAttachmentUpdate(req, attachmentPlan, !!updated);
       AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "assigned", actionDetails: `Work order ${workOrder.workOrderNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       // Fire-and-forget notify — same helper already used at create time
@@ -1468,10 +1506,12 @@ exports.updateWorkOrder = async (req, res) => {
       );
     }
 
+    await applyAttachments();
     const updated = await WorkOrder.findByIdAndUpdate(id, updateData, {
       new: true,
       runValidators: true,
     }).populate("dynamicStatus", "name description");
+    await finishAttachmentUpdate(req, attachmentPlan, !!updated);
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "updated", actionDetails: `Work order ${workOrder.workOrderNumber} updated`, changes: updated ? diffFields(workOrder, updated, WO_AUDIT_FIELDS) : [], buildingId: updated?.building || workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Work order updated successfully", {
@@ -1480,7 +1520,7 @@ exports.updateWorkOrder = async (req, res) => {
   } catch (err) {
     return sendError(res, err.message || "Failed to update work order", 500);
   }
-};
+});
 
 // Update work order status
 exports.updateWorkOrderStatus = async (req, res) => {
@@ -1543,7 +1583,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
         ["WORK_ORDER_ASSIGNED", "WORK_ORDER_ACCEPT_DECLINE_REMINDER"],
         { userId: vendorId },
       );
-      return sendSuccess(res, "Work order accepted", { workOrder: wo });
+      return sendSuccess(res, "Work order accepted", {
+        workOrder: withVendorAttachmentAccess(req.user, wo, "workOrder"),
+      });
     }
 
     // ── Company pool path ───────────────────────────────────────────
@@ -1570,8 +1612,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
       {
         _id: id,
         vendor: null,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -1639,7 +1682,9 @@ exports.vendorAcceptWorkOrder = async (req, res) => {
     await resolveAcceptDeclineReminder(claimed._id, vendorId);
     await scheduleTenantContactReminder(claimed);
 
-    return sendSuccess(res, "Work order accepted", { workOrder: claimed });
+    return sendSuccess(res, "Work order accepted", {
+      workOrder: withVendorAttachmentAccess(req.user, claimed, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to accept work order", 500);
   }
@@ -1681,7 +1726,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
         ["WORK_ORDER_ASSIGNED", "WORK_ORDER_ACCEPT_DECLINE_REMINDER"],
         { userId: vendorId },
       );
-      return sendSuccess(res, "Work order declined", { workOrder: wo });
+      return sendSuccess(res, "Work order declined", {
+        workOrder: withVendorAttachmentAccess(req.user, wo, "workOrder"),
+      });
     }
 
     // ── Company pool path ───────────────────────────────────────────
@@ -1705,8 +1752,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
     const updated = await WorkOrder.findOneAndUpdate(
       {
         _id: id,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -1716,6 +1764,15 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       },
       { new: true },
     );
+
+    // Own entry answered, superseded or expired in the meantime
+    if (!updated) {
+      return sendError(
+        res,
+        "You have already responded to this work order",
+        400,
+      );
+    }
 
     // Only escalate to overall "declined" if EVERY invited vendor has declined
     const allDeclined = updated.vendorResponses.every(
@@ -1745,7 +1802,9 @@ exports.vendorDeclineWorkOrder = async (req, res) => {
       { userId: vendorId },
     );
 
-    return sendSuccess(res, "Work order declined", { workOrder: updated });
+    return sendSuccess(res, "Work order declined", {
+      workOrder: withVendorAttachmentAccess(req.user, updated, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to decline work order", 500);
   }
@@ -1841,7 +1900,9 @@ exports.vendorUpdateWorkOrder = async (req, res) => {
       "name description",
     );
 
-    return sendSuccess(res, "Work order updated", { workOrder: updated });
+    return sendSuccess(res, "Work order updated", {
+      workOrder: withVendorAttachmentAccess(req.user, updated, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to update work order", 500);
   }
@@ -2052,10 +2113,12 @@ exports.vendorRequestDueDateExtension = async (req, res) => {
     await workOrder.save();
 
     // Socket / Notification
-    getIO().emit("work-order:due-date-extension-requested", {
-      workOrderId: workOrder._id,
-      workOrderNumber: workOrder.workOrderNumber,
-    });
+    getIO()
+      .to(`workorder:${workOrder._id}`)
+      .emit("work-order:due-date-extension-requested", {
+        workOrderId: workOrder._id,
+        workOrderNumber: workOrder.workOrderNumber,
+      });
 
     getIO()
       .to(`workorder:${workOrder._id}`)
@@ -2080,7 +2143,9 @@ exports.vendorRequestDueDateExtension = async (req, res) => {
       entityId: workOrder._id,
     }).catch(console.error);
 
-    return sendSuccess(res, "Due date extension requested", { workOrder });
+    return sendSuccess(res, "Due date extension requested", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message, 500);
   }
@@ -2296,7 +2361,10 @@ exports.markWorkOrderCompleted = async (req, res) => {
         const file = req.files[i];
         const metadata = invoiceMeta[i] || {};
         const fileType = getFileType(file.mimetype);
-        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders");
+        const invoiceUrl = await uploadFile(file, "uploads/Repair/workOrders", {
+          uploadedBy: req.user._id,
+          actorId: req.impersonatedBy || req.user._id,
+        });
 
         await Document.create({
           fileName: metadata.fileName || file.originalname,
@@ -2425,7 +2493,9 @@ exports.markWorkOrderCompleted = async (req, res) => {
       await scheduleKeyReturnReminder(workOrder);
     }
 
-    return sendSuccess(res, "Work order marked as completed", { workOrder });
+    return sendSuccess(res, "Work order marked as completed", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to complete work order", 500);
   }
@@ -2479,7 +2549,10 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       const metadata = invoiceMeta[i] || {};
 
       const fileType = getFileType(file.mimetype);
-      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices");
+      const invoiceUrl = await uploadFile(file, "uploads/Repair/invoices", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
 
       await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -2518,7 +2591,9 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       "INVOICE_UPLOAD_PENDING",
     );
 
-    return sendSuccess(res, "Invoice uploaded successfully", { workOrder });
+    return sendSuccess(res, "Invoice uploaded successfully", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to upload invoice", 500);
   }
@@ -2566,7 +2641,9 @@ exports.vendorConfirmKeyReturn = async (req, res) => {
   // ── REMINDER ENGINE: stop key return reminders — action is done ───────
   await resolveNotificationsForEntity(workOrder._id, "KEY_RETURN_PENDING");
 
-  return sendSuccess(res, "Key return confirmed", { workOrder });
+  return sendSuccess(res, "Key return confirmed", {
+    workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+  });
 };
 
 exports.vendorBulkConfirmKeyReturn = async (req, res) => {
@@ -2882,7 +2959,7 @@ exports.deleteWorkOrder = async (req, res) => {
     const workOrder = await WorkOrder.findById(id);
 
     if (!workOrder) return sendError(res, "Work order not found", 404);
-    if (workOrder.fileUrl) await deleteFile(workOrder.fileUrl);
+    await deleteStoredFiles(workOrder);
 
     // ── REMINDER ENGINE: cancel any active reminders for this entity ──────
     await cancelAllReminders(workOrder._id);
@@ -2910,7 +2987,7 @@ exports.bulkDeleteWorkOrders = async (req, res) => {
 
     const workOrders = await WorkOrder.find(scopedFilter);
     for (const wo of workOrders) {
-      if (wo.fileUrl) await deleteFile(wo.fileUrl);
+      await deleteStoredFiles(wo);
       // ── REMINDER ENGINE: cancel reminders per entity ───────────────────
       await cancelAllReminders(wo._id);
     }
@@ -2981,7 +3058,7 @@ exports.closeWorkOrder = async (req, res) => {
     res.json({
       success: true,
       message: "Work order closed successfully",
-      data: workOrder,
+      data: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (error) {
     console.error("Error closing work order:", error);
@@ -3893,8 +3970,12 @@ exports.bulkDeleteInspectionRequests = async (req, res) => {
 };
 
 // Create Service Agreement
-exports.createServiceAgreement = async (req, res) => {
+exports.createServiceAgreement = withUploadCleanup(async (req, res) => {
   try {
+    // Attachments: count, size and content checks before anything else
+    const attachmentPlan = await prepareAttachmentCreate(req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+
     const {
       category,
       building,
@@ -3999,12 +4080,12 @@ exports.createServiceAgreement = async (req, res) => {
         sequenceName: "serviceAgreement",
         // Upload only once we know the agreement is valid (no orphan files)
         afterValidate: async (doc) => {
-          if (req.file) {
-            doc.fileUrl = await uploadFile(
-              req.file,
-              "uploads/Repair/serviceAgreements",
-            );
-          }
+          await applyAttachmentCreate(
+            req,
+            doc,
+            attachmentPlan.files,
+            SA_UPLOAD_FOLDER,
+          );
         },
         assignNumber: (doc, seq) => {
           const base = `SA #${seq.toString().padStart(4, "0")}`;
@@ -4016,6 +4097,8 @@ exports.createServiceAgreement = async (req, res) => {
         },
       },
     );
+    // Saved: keep this first — later failures must never delete its files
+    req.repairUploadsCommitted = true;
     AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "created", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} created (${serviceAgreement.category}${serviceAgreement.recurringSchedule ? `, ${serviceAgreement.recurringSchedule}` : ""})`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     sendSuccess(
@@ -4043,7 +4126,7 @@ exports.createServiceAgreement = async (req, res) => {
       500,
     );
   }
-};
+});
 
 // Shared fan-out notifier for Service Agreements (mirrors notifyVendorAssigned for WorkOrder)
 async function notifyVendorAssignedSA(serviceAgreement, vendorIds) {
@@ -4195,7 +4278,7 @@ exports.getServiceAgreements = async (req, res) => {
 
     const serviceAgreementsWithCategory = await Promise.all(
       serviceAgreements.map(async (sa) => {
-        const doc = sa.toObject();
+        const doc = withNormalizedAttachments(sa.toObject());
         doc.category = await resolveCategoryName(doc.category);
         return doc;
       }),
@@ -4295,7 +4378,13 @@ exports.getServiceAgreementById = async (req, res) => {
 
     return sendSuccess(res, "Service agreement fetched successfully", {
       serviceAgreement: {
-        ...serviceAgreement.toObject(),
+        ...withNormalizedAttachments(
+          withVendorAttachmentAccess(
+            req.user,
+            serviceAgreement.toObject(),
+            "serviceAgreement",
+          ),
+        ),
         categoryName,
         categoryId,
       },
@@ -4386,7 +4475,7 @@ exports.getServiceAgreementsByBuilding = async (req, res) => {
     ]);
 
     return sendSuccess(res, "Service agreements fetched successfully", {
-      serviceAgreements,
+      serviceAgreements: serviceAgreements.map(withNormalizedAttachments),
       total,
       page: parseInt(page),
       pages: Math.ceil(total / limit),
@@ -4469,7 +4558,11 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
         },
       );
       return sendSuccess(res, "Service agreement accepted", {
-        serviceAgreement: sa,
+        serviceAgreement: withVendorAttachmentAccess(
+          req.user,
+          sa,
+          "serviceAgreement",
+        ),
       });
     }
 
@@ -4495,8 +4588,9 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
       {
         _id: id,
         vendor: null,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -4559,7 +4653,11 @@ exports.vendorAcceptServiceAgreement = async (req, res) => {
     );
 
     return sendSuccess(res, "Service agreement accepted", {
-      serviceAgreement: claimed,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        claimed,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(
@@ -4602,7 +4700,11 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
         },
       );
       return sendSuccess(res, "Service agreement declined", {
-        serviceAgreement: sa,
+        serviceAgreement: withVendorAttachmentAccess(
+          req.user,
+          sa,
+          "serviceAgreement",
+        ),
       });
     }
 
@@ -4626,8 +4728,9 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     const updated = await ServiceAgreement.findOneAndUpdate(
       {
         _id: id,
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
       {
         $set: {
@@ -4637,6 +4740,15 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
       },
       { new: true },
     );
+
+    // Own entry answered or superseded in the meantime
+    if (!updated) {
+      return sendError(
+        res,
+        "You have already responded to this service agreement",
+        400,
+      );
+    }
 
     const allDeclined = updated.vendorResponses.every(
       (r) => r.response === "declined",
@@ -4663,7 +4775,11 @@ exports.vendorDeclineServiceAgreement = async (req, res) => {
     );
 
     return sendSuccess(res, "Service agreement declined", {
-      serviceAgreement: updated,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        updated,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(
@@ -4705,8 +4821,9 @@ exports.getVendorServiceAgreements = async (req, res) => {
       $or: [
         { vendor: vendorId },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "pending",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "pending" },
+          },
         },
       ],
     };
@@ -4821,7 +4938,9 @@ exports.getVendorServiceAgreements = async (req, res) => {
     }
 
     return sendSuccess(res, "Vendor service agreements fetched", {
-      serviceAgreements,
+      serviceAgreements: serviceAgreements.map((sa) =>
+        withVendorAttachmentAccess(req.user, sa, "serviceAgreement"),
+      ),
       pagination: { current: page, pages: Math.ceil(total / limit), total },
     });
   } catch (err) {
@@ -4855,10 +4974,11 @@ exports.getVendorNewServiceAgreementCount = async (req, res) => {
 };
 
 // Update Service Agreement
-exports.updateServiceAgreement = async (req, res) => {
+exports.updateServiceAgreement = withUploadCleanup(async (req, res) => {
   try {
     const { id } = req.params;
-    const updateData = { ...req.body };
+    // Attachments / fileUrl only change through the attachment plan below
+    const updateData = stripAttachmentFields({ ...req.body });
 
     if (!(await ensureInScope(req, res, SA_GUARD, id))) return;
 
@@ -4867,10 +4987,6 @@ exports.updateServiceAgreement = async (req, res) => {
       updateData.recurringSchedule = toNullableEnum(
         updateData.recurringSchedule,
       );
-    }
-
-    if (req.body.removeExistingFile === "true") {
-      updateData.fileUrl = null;
     }
 
     const serviceAgreement = await ServiceAgreement.findById(id);
@@ -4905,18 +5021,17 @@ exports.updateServiceAgreement = async (req, res) => {
       updateData.category = await resolveCategoryName(updateData.category);
     }
 
-    if (req.body.removeExistingFile === "true" && serviceAgreement.fileUrl) {
-      await deleteFile(serviceAgreement.fileUrl);
-      updateData.fileUrl = null;
-    }
-
-    if (req.file) {
-      if (serviceAgreement.fileUrl) await deleteFile(serviceAgreement.fileUrl);
-      updateData.fileUrl = await uploadFile(
-        req.file,
-        "uploads/Repair/serviceAgreements",
+    // Attachments: work out keep / remove / replace / add (no side effects yet)
+    const attachmentPlan = await prepareAttachmentUpdate(serviceAgreement, req);
+    if (attachmentPlan.error) return sendError(res, attachmentPlan.error, 400);
+    // Uploads happen right before the save; removed files are deleted after it
+    const applyAttachments = async () => {
+      if (!attachmentPlan.changed) return;
+      Object.assign(
+        updateData,
+        await applyAttachmentUpdate(req, attachmentPlan, SA_UPLOAD_FOLDER),
       );
-    }
+    };
 
     const incomingCompany = updateData.company;
     const currentCompany = serviceAgreement.assignedCompany?.toString();
@@ -4960,10 +5075,12 @@ exports.updateServiceAgreement = async (req, res) => {
       updateData.reassignedBy = req.user._id;
       updateData.awaitingCycleRouting = false;
 
+      await applyAttachments();
       const updated = await ServiceAgreement.findByIdAndUpdate(id, updateData, {
         new: true,
         runValidators: true,
       }).populate("assignedCompany", "companyName");
+      await finishAttachmentUpdate(req, attachmentPlan, !!updated);
       AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "assigned", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} reassigned to ${updated?.assignedCompany?.companyName || "a vendor company"}`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
       await Promise.all(
@@ -4987,10 +5104,12 @@ exports.updateServiceAgreement = async (req, res) => {
       );
     }
 
+    await applyAttachments();
     const updated = await ServiceAgreement.findByIdAndUpdate(id, updateData, {
       new: true,
       runValidators: true,
     });
+    await finishAttachmentUpdate(req, attachmentPlan, !!updated);
     AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "updated", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} updated`, changes: updated ? diffFields(serviceAgreement, updated, SA_AUDIT_FIELDS) : [], buildingId: updated?.building || serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Service agreement updated successfully", {
@@ -5003,7 +5122,7 @@ exports.updateServiceAgreement = async (req, res) => {
       500,
     );
   }
-};
+});
 
 // Delete Service Agreement
 exports.deleteServiceAgreement = async (req, res) => {
@@ -5018,7 +5137,7 @@ exports.deleteServiceAgreement = async (req, res) => {
       return sendError(res, "Service agreement not found", 404);
     AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "deleted", actionDetails: `Service agreement ${serviceAgreement.serviceAgreementNumber} deleted`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
-    if (serviceAgreement.fileUrl) await deleteFile(serviceAgreement.fileUrl);
+    await deleteStoredFiles(serviceAgreement);
 
     await ServiceAgreement.findByIdAndDelete(id);
 
@@ -5049,7 +5168,7 @@ exports.bulkDeleteServiceAgreements = async (req, res) => {
 
     const agreements = await ServiceAgreement.find(scopedFilter);
     for (const sa of agreements) {
-      if (sa.fileUrl) await deleteFile(sa.fileUrl);
+      await deleteStoredFiles(sa);
     }
 
     const result = await ServiceAgreement.deleteMany(scopedFilter);

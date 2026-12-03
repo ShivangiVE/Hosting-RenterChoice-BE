@@ -17,6 +17,7 @@ const sendEmail = async (to, subject, text, html) => {
 
     await transporter.sendMail(mailOptions);
     console.log(`Email sent to ${maskEmail(to)}`);
+     console.log(`text sent to ${text}`);
   } catch (error) {
     const safeMsg = scrubSensitive(error?.message || String(error));
     const code = error?.code

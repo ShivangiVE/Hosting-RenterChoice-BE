@@ -19,6 +19,7 @@ const {
 } = require("../../services/emailService");
 const { sendError, sendSuccess } = require("../../utils/response");
 const {
+  ACCOUNT_DEACTIVATED,
   PASSWORD_RESET_REQUIRED,
   PASSWORD_RESET_REQUIRED_MSG,
 } = require("../../utils/forceReset/sessionCheck");
@@ -41,6 +42,9 @@ const findSignupPortfolio = (accountNumber) =>
   })
     .select("_id portfolioName")
     .lean();
+
+const COMPANY_INACTIVE = "COMPANY_INACTIVE";
+const INVALID_COMPANY_NUMBER_MSG = "Invalid company account number";
 
 async function linkOrCreateOwnerContact(user, session) {
   const existing = await Contact.findOne({
@@ -107,7 +111,12 @@ async function claimInvitedOwner(
   // One atomic, single-use update (two parallel submits can't both succeed)
   const passwordHash = await bcrypt.hash(password, await bcrypt.genSalt(10));
   const claimed = await User.findOneAndUpdate(
-    { _id: user._id, accountStatus: "invited", inviteTokenHash: tokenHash },
+    {
+      _id: user._id,
+      accountStatus: "invited",
+      inviteTokenHash: tokenHash,
+      isActive: { $ne: false }, // a deactivated owner can't claim the invite
+    },
     {
       $set: {
         password: passwordHash,
@@ -273,7 +282,7 @@ exports.register = async (req, res, next) => {
         isActive: true,
       }).lean();
       if (!companyDoc) {
-        return sendError(res, "Invalid company account number", 400);
+        return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
       }
     }
 
@@ -346,6 +355,19 @@ exports.register = async (req, res, next) => {
     let user;
     try {
       await session.withTransaction(async () => {
+        // The company may have been deactivated since the check above
+        if (
+          companyDoc &&
+          !(await Company.exists({
+            _id: companyDoc._id,
+            isActive: true,
+          }).session(session))
+        ) {
+          throw Object.assign(new Error(INVALID_COMPANY_NUMBER_MSG), {
+            code: COMPANY_INACTIVE,
+          });
+        }
+
         [user] = await User.create(
           [
             {
@@ -402,6 +424,9 @@ exports.register = async (req, res, next) => {
   } catch (err) {
     if (err?.code === 11000) {
       return sendError(res, "Email already registered", 409);
+    }
+    if (err?.code === COMPANY_INACTIVE) {
+      return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
     }
     if (err?.name === "ValidationError") {
       return sendError(res, err.message, 400);
@@ -526,6 +551,7 @@ exports.login = async (req, res, next) => {
         res,
         "Your account has been deactivated, Please contact RenterChoice",
         403,
+        { code: ACCOUNT_DEACTIVATED },
       );
     }
 
@@ -743,7 +769,10 @@ exports.uploadProfileImage = async (req, res) => {
     const previousImage = user.profileImage;
 
     // Upload new avatar first, so a failed upload keeps the old one
-    const imageUrl = await uploadFile(req.file, "uploads/avatars");
+    const imageUrl = await uploadFile(req.file, "uploads/avatars", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     user.profileImage = imageUrl;
     await user.save();

@@ -1,16 +1,9 @@
-const fs = require("fs");
 const multer = require("multer");
 const path = require("path");
-
-// Ensure uploads/avatars directory exists
-const uploadDir = path.join(process.cwd(), "uploads", "avatars");
-
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+const { TEMP_DIR, tempUploader } = require("../utils/uploadTemp");
 
 const storage = multer.diskStorage({
-  destination: uploadDir,
+  destination: TEMP_DIR,
   filename: (req, file, cb) => {
     const ext = path.extname(file.originalname);
     cb(null, `avatar-${req.user.id}-${Date.now()}${ext}`);
@@ -30,4 +23,4 @@ const profileUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB limit
 });
 
-module.exports = profileUpload;
+module.exports = tempUploader(profileUpload);

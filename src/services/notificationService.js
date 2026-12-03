@@ -47,6 +47,11 @@ exports.createNotification = async ({
     return null;
   }
 
+  // Deactivated users get nothing on any channel, mandatory categories included
+  if (user && (await User.exists({ _id: user, isActive: false }))) {
+    return null;
+  }
+
   if (REMINDER_TYPES.includes(type)) {
     const recentCutoff = new Date(Date.now() - DEDUP_WINDOW_MS);
     const duplicate = await Notification.findOne({

@@ -22,7 +22,11 @@ async function getOwnerDocumentScope(ownerId) {
     return { portfolios: [], portfolioIds: [], buildingIds: [], buildings: [] };
   }
 
-  const direct = await Building.find({ portfolio: { $in: portfolioIds } })
+  // Top-level only: a unit's own portfolio can be stale after its building moves
+  const direct = await Building.find({
+    portfolio: { $in: portfolioIds },
+    parentBuilding: null,
+  })
     .select(BUILDING_FIELDS)
     .lean();
   const directIds = direct.map((b) => b._id);
@@ -61,9 +65,10 @@ async function ownerCanAccessDocument(document, ownerId) {
     const id = ref?._id || ref;
     return !!id && ids.some((x) => String(x) === String(id));
   };
-  return (
-    has(portfolioIds, document.portfolio) || has(buildingIds, document.building)
-  );
+  // Same rule as getOwnerDocuments: the building decides when there is one
+  return document.building
+    ? has(buildingIds, document.building)
+    : has(portfolioIds, document.portfolio);
 }
 
 module.exports = { getOwnerDocumentScope, ownerCanAccessDocument };

@@ -8,6 +8,7 @@ const { startJobs } = require("./src/jobs/reminder.job");
 const {
   startInvoiceDraftCleanupJob,
 } = require("./src/jobs/invoiceDraftCleanup.job");
+const { sweepTempFiles } = require("./src/utils/uploadTemp");
 
 const PORT = process.env.PORT || 3000;
 
@@ -21,6 +22,8 @@ process.on("unhandledRejection", (reason) => {
 });
 
 const server = http.createServer(app);
+// Large attachment uploads (up to 150 MB) need longer than Node's 5 min default
+server.requestTimeout = 10 * 60 * 1000;
 
 // connectDB().then(() => {
 //   socket.init(server);
@@ -41,6 +44,9 @@ connectDB()
 
     startJobs();
     startInvoiceDraftCleanupJob();
+    sweepTempFiles().catch((err) =>
+      console.error("Upload temp sweep failed:", err.message),
+    );
 
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
   })

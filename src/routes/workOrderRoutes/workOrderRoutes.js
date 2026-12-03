@@ -107,7 +107,7 @@ router.post(
   "/work-order",
   protect,
   authorize(...WORK_ORDER_ROLES),
-  upload.workOrderUpload.single("file"),
+  upload.repairAttachmentUpload.workOrder,
   createWorkOrder,
 );
 
@@ -217,7 +217,7 @@ router.put(
   "/work-orders/:id",
   protect,
   authorize(...WORK_ORDER_ROLES),
-  upload.workOrderUpload.single("file"),
+  upload.repairAttachmentUpload.workOrder,
   updateWorkOrder,
 );
 
@@ -581,7 +581,7 @@ router.post(
   "/service-agreement",
   protect,
   authorize(...WORK_ORDER_ROLES),
-  upload.serviceAgreementUpload.single("file"),
+  upload.repairAttachmentUpload.serviceAgreement,
   createServiceAgreement,
 );
 
@@ -645,7 +645,7 @@ router.put(
   "/service-agreements/:id",
   protect,
   authorize(...WORK_ORDER_ROLES),
-  upload.serviceAgreementUpload.single("file"),
+  upload.repairAttachmentUpload.serviceAgreement,
   updateServiceAgreement,
 );
 
