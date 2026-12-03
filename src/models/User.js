@@ -108,11 +108,10 @@ const userSchema = new mongoose.Schema(
     },
     ownerInviteSentAt: { type: Date, default: null },
 
-    // Brokerage/Team whose deactivation switched this user off (null = not cascaded).
-    // Reactivating that brokerage/team re-activates only these users.
+    // Brokerage / Team, or Company (vendors), whose deactivation switched this
+    // user off (null = not cascaded). Reactivating it re-activates only these users.
     deactivatedVia: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Team",
       default: null,
       index: true,
     },
@@ -173,6 +172,26 @@ const userSchema = new mongoose.Schema(
     // Internal "reset via email link" — only the SHA-256 hash is stored
     // resetPasswordToken: { type: String, select: false, index: true },
     // resetPasswordTokenExpires: { type: Date, default: null },
+
+    // ── Admin force reset / reset link (all user types) ──
+    // true → login is blocked (403 PASSWORD_RESET_REQUIRED) until a new password is set
+    mustResetPassword: { type: Boolean, default: false, index: true },
+    // One-time reset link: only the SHA-256 hash is stored (utils/forceReset/resetToken)
+    resetTokenHash: {
+      type: String,
+      select: false,
+      index: { sparse: true },
+    },
+    resetTokenExpires: { type: Date, select: false },
+    // Set by an admin force reset, and by any password change/reset when
+    // SIGNOUT_ALL_ON_PASSWORD_CHANGE=true (utils/markPasswordChanged): tokens
+    // issued before it are rejected by protect + the socket handshake
+    // (all platforms, incl. mobile)
+    passwordChangedAt: { type: Date },
+    // Set by utils/endUserSessions: tokens issued before it are rejected by
+    // protect + the socket handshake (all platforms, incl. mobile)
+    sessionsRevokedAt: { type: Date, default: null },
+    forceResetRun: { type: mongoose.Schema.Types.ObjectId, default: null },
 
     // Portfolio-deactivation "notify team admin" throttling (Owner login
     // flow): max 3 sends total, 3-day gap required between each.

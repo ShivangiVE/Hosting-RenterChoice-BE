@@ -28,6 +28,7 @@ const internalUsers = require("./src/routes/internalUsers/internalUserRoutes");
 const noteRoutes = require("./src/routes/notes&Documents/noteRoutes");
 const documentRoutes = require("./src/routes/notes&Documents/DocumentRoutes");
 const auditRoutes = require("./src/routes/auditRoutes/auditRoutes");
+const auditFeedRoutes = require("./src/routes/auditRoutes/auditFeedRoutes");
 const advertisingRoutes = require("./src/routes/advertising/advertisingRoutes");
 const exportRoutes = require("./src/routes/exportRoutes/exportRoutes");
 const notificationRoutes = require("./src/routes/notificationRoutes/notificationRoutes");
@@ -35,6 +36,7 @@ const notificationPreferenceRoutes = require("./src/routes/notificationRoutes/no
 const pushTokenRoutes = require("./src/routes/notificationRoutes/pushTokenRoutes");
 const conversationRoutes = require("./src/routes/communication/conversationRoutes");
 const messageRoutes = require("./src/routes/communication/messageRoutes");
+const ownerChatRoutes = require("./src/routes/communication/ownerChatRoutes");
 const userPreferenceRoutes = require("./src/routes/userPreferenceRoutes/userPreferenceRoutes");
 const contactRoutes = require("./src/routes/contactCards/contactCardRoutes");
 const companyRoutes = require("./src/routes/contactCards/companyRoutes");
@@ -42,6 +44,8 @@ const paymentInfoRequestRoutes = require("./src/routes/contactCards/paymentInfoR
 const vendorTypeRoutes = require("./src/routes/contactCards/vendorTypeRoutes");
 const searchRoutes = require("./src/routes/searchRoutes/searchRoutes");
 const emailTemplateRoutes = require("./src/routes/Settings/emailTemplateRoutes");
+const scopedForceResetRoutes = require("./src/routes/security/forceResetRoutes");
+const fileAccessRoutes = require("./src/routes/fileAccess/fileAccessRoutes");
 const allowedOrigins = require("./src/config/corsOrigins");
 
 // const app = express();
@@ -61,7 +65,28 @@ app.use(express.json());
 // app.use("/uploads", express.static("uploads"));
 
 // Production
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+const {
+  countDirectUploadHit,
+  blockEnforcedUploads,
+  keyOfUploadsPath,
+  uploadsStaticHeaders,
+} = require("./src/utils/fileAccess");
+// Folder-only hit counter (static + S3 fallback), logged every 10 min
+app.use("/uploads", countDirectUploadHit);
+// FILE_ACCESS_ENFORCE_FOLDERS: never serve enforced folders directly (static + S3)
+app.use("/uploads", blockEnforcedUploads);
+// Virus scan (static + S3 fallback); log-only until MALWARE_SCAN_ENFORCE
+const { scanUploads } = require("./src/utils/malwareScan");
+app.use("/uploads", scanUploads(keyOfUploadsPath));
+app.use(
+  "/uploads",
+  express.static(path.join(__dirname, "uploads"), {
+    setHeaders: uploadsStaticHeaders, // nosniff, disposition, CSP sandbox
+  }),
+);
+// S3 mode: anything not on local disk → 302 to a short-lived signed S3 URL
+const { s3UploadsRedirect } = require("./src/utils/storageService");
+if (s3UploadsRedirect) app.use("/uploads", s3UploadsRedirect);
 
 app.get("/", (req, res) => {
   res.send("API is working");
@@ -98,6 +123,7 @@ app.use("/api/note-categories", noteCategoryRoutes);
 app.use("/api/notes", noteRoutes);
 app.use("/api/documents", documentRoutes);
 app.use("/api/audit", auditRoutes);
+app.use("/api/audits", auditFeedRoutes);
 app.use("/api/advertising", advertisingRoutes);
 app.use("/api/download", exportRoutes);
 app.use("/api/notifications", notificationRoutes);
@@ -105,6 +131,7 @@ app.use("/api/notification-preferences", notificationPreferenceRoutes);
 app.use("/api/push-tokens", pushTokenRoutes);
 app.use("/api/conversations", conversationRoutes);
 app.use("/api/messages", messageRoutes);
+app.use("/api/owner-chats", ownerChatRoutes);
 app.use("/api", userPreferenceRoutes);
 app.use("/api/contacts", contactRoutes);
 app.use("/api/companies", companyRoutes);
@@ -112,6 +139,8 @@ app.use("/api/payment-info-requests", paymentInfoRequestRoutes);
 app.use("/api/vendor-types", vendorTypeRoutes);
 app.use("/api/search", searchRoutes);
 app.use("/api/email-templates", emailTemplateRoutes);
+app.use("/api/security/force-reset", scopedForceResetRoutes);
+app.use("/api/files", fileAccessRoutes);
 
 app.use(errorHandler);
 

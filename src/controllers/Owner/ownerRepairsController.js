@@ -7,7 +7,13 @@ const User = require("../../models/User");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const { sendSuccess, sendError } = require("../../utils/response");
 const { getOwnerDocumentScope } = require("../../utils/ownerDocumentScope");
+const { findWorkOrderInScope } = require("../../utils/repairScope");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
+const {
+  buildAttachment,
+  replaceLegacyAttachment,
+  syncFileUrl,
+} = require("../../utils/repairAttachments");
 const { createWithSequence, PENDING_NUMBER } = require("../../utils/sequence");
 const {
   createNotification,
@@ -16,6 +22,7 @@ const {
 const {
   notifyOwnerRequestReviewers,
 } = require("../../services/ownerRequestNotifier");
+const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
 
 const STATUS_VALUES = ["open", "closed"];
 const TYPE_VALUES = ["workOrder", "serviceAgreement"];
@@ -36,6 +43,7 @@ const COMMON_FIELDS = {
   description: 1,
   closingComments: 1,
   building: 1,
+  unit: 1,
   vendor: 1,
   assignedCompany: 1,
   category: 1,
@@ -45,6 +53,7 @@ const COMMON_FIELDS = {
 // Same populate for the list and the details popup
 const OWNER_POPULATE = [
   { path: "building", select: "formData.address unitNumber" },
+  { path: "unit", select: "formData.address unitNumber" },
   { path: "dynamicStatus", select: "name" },
   {
     path: "vendor",
@@ -55,11 +64,11 @@ const OWNER_POPULATE = [
 ];
 
 const WO_DETAIL_FIELDS =
-  "workOrderNumber category building description status dynamicStatus vendor " +
+  "workOrderNumber category building unit description status dynamicStatus vendor " +
   "assignedCompany dueDate completeDate closingComments createdAt createdBy " +
   "source reviewStatus assignmentType cancelledAt fileUrl";
 const SA_DETAIL_FIELDS =
-  "serviceAgreementNumber category building description status vendor " +
+  "serviceAgreementNumber category building unit description status vendor " +
   "assignedCompany startDate endDate recurringSchedule closedAt closingComments createdAt";
 
 const addressLabel = (b) =>
@@ -69,6 +78,18 @@ const addressLabel = (b) =>
   ]
     .filter(Boolean)
     .join(" - ");
+
+// Row address: the unit when set (its own address, else the parent's),
+// otherwise exactly today's building label
+const rowAddressLabel = (r) =>
+  r.unit
+    ? addressLabel({
+        ...r.unit,
+        formData: {
+          address: r.unit.formData?.address || r.building?.formData?.address,
+        },
+      })
+    : addressLabel(r.building);
 
 const vendorLabel = (r) =>
   r.vendor?.company?.companyName ||
@@ -91,18 +112,23 @@ const toOwnerStatusLabel = (r) => {
  * Edit:   own request, still open and still waiting for approval.
  * Cancel: own request, still open, and no vendor arranged yet
  *         (pending approval, or approved but not assigned).
+ * Both:   the building is still in the owner's scope (Active portfolio).
  * The DB filters below enforce the same rules atomically on write. */
-const ownerBase = (id, ownerId) => ({
+const ownerBase = (id, ownerId, buildingIds) => ({
   _id: id,
   createdBy: ownerId,
   source: "owner",
   status: "open",
+  building: { $in: buildingIds },
 });
 
-const editableFilter = (id, ownerId) => ({
-  ...ownerBase(id, ownerId),
+const editableFilter = (id, ownerId, buildingIds) => ({
+  ...ownerBase(id, ownerId, buildingIds),
   reviewStatus: "pending_review",
 });
+
+const isBuildingIn = (buildingIds, building) =>
+  buildingIds.some((b) => String(b) === String(building));
 
 const ownerActions = (r, ownerId) => {
   const ownOpen =
@@ -124,18 +150,20 @@ const ownerActions = (r, ownerId) => {
 };
 
 // Explains WHY an edit/cancel was refused (only runs on the failure path)
-const sendActionDenied = async (res, id, ownerId, action) => {
+const sendActionDenied = async (res, id, ownerId, action, buildingIds) => {
   const wo = await WorkOrder.findById(id)
     .select(
-      "createdBy source status reviewStatus cancelledAt vendor assignmentType",
+      "createdBy source status reviewStatus cancelledAt vendor assignmentType building",
     )
     .lean();
 
-  // Not theirs → behave as if it doesn't exist (no information leak)
+  // Not theirs, or on a building no longer in their scope → behave as if it
+  // doesn't exist (no information leak)
   if (
     !wo ||
     wo.source !== "owner" ||
-    String(wo.createdBy) !== String(ownerId)
+    String(wo.createdBy) !== String(ownerId) ||
+    !isBuildingIn(buildingIds, wo.building)
   ) {
     return sendError(res, "Request not found", 404);
   }
@@ -247,7 +275,18 @@ exports.getOwnerRepairs = async (req, res) => {
       );
     }
 
-    const match = { building: { $in: scoped.map((b) => b._id) } };
+    const scopedIds = scoped.map((b) => b._id);
+    // Address filter also matches unit-level rows (building = parent, unit = id);
+    // no address filter → unchanged
+    const match =
+      buildingId && buildingId !== "All"
+        ? {
+            $or: [
+              { building: { $in: scopedIds } },
+              { unit: { $in: scopedIds } },
+            ],
+          }
+        : { building: { $in: scopedIds } };
     if (status) match.status = status; // no status = All
 
     const woBranch =
@@ -340,9 +379,14 @@ exports.getOwnerRepairs = async (req, res) => {
       category:
         catName.get(String(r.category)) ||
         (mongoose.isValidObjectId(r.category) ? "" : r.category || ""),
-      buildingId: r.building?._id || null,
-      address: r.building ? addressLabel(r.building) : "",
-      portfolioId: portfolioOf.get(String(r.building?._id)) || null,
+      // Unit-level rows report the unit (what the owner picked), exactly as
+      // the old shape did when the unit id was stored in `building`
+      buildingId: r.unit?._id || r.building?._id || null,
+      address: r.building ? rowAddressLabel(r) : "",
+      portfolioId:
+        portfolioOf.get(String(r.unit?._id)) ||
+        portfolioOf.get(String(r.building?._id)) ||
+        null,
       assignedVendor: vendorLabel(r),
       isMine: String(r.createdBy) === ownerId,
       ...ownerActions(r, ownerId),
@@ -407,8 +451,9 @@ exports.getOwnerRepairDetails = async (req, res) => {
         categoryId: mongoose.isValidObjectId(doc.category)
           ? String(doc.category)
           : null,
-        buildingId: doc.building?._id || null,
-        address: doc.building ? addressLabel(doc.building) : "—",
+        // Unit-level → the unit (keeps the edit form's address preselected)
+        buildingId: doc.unit?._id || doc.building?._id || null,
+        address: doc.building ? rowAddressLabel(doc) : "—",
         assignedVendor: vendorLabel(doc) || "Not assigned yet",
         description: doc.description || "",
         status: doc.status,
@@ -460,6 +505,7 @@ exports.getOwnerRepairFormOptions = async (req, res) => {
 
 // Owner: create a Work Order that waits for Internal Team approval
 exports.createOwnerWorkOrder = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const building = String(req.body?.building || "");
     if (!mongoose.isValidObjectId(building)) {
@@ -474,7 +520,9 @@ exports.createOwnerWorkOrder = async (req, res) => {
     }
 
     // Owners can only raise requests for their own properties
-    const { buildingIds } = await getOwnerDocumentScope(req.user._id);
+    const { buildingIds, buildings } = await getOwnerDocumentScope(
+      req.user._id,
+    );
     if (!buildingIds.some((id) => String(id) === building)) {
       discardUpload(req);
       return sendError(
@@ -482,6 +530,23 @@ exports.createOwnerWorkOrder = async (req, res) => {
         "You can only create requests for your own properties",
         403,
       );
+    }
+
+    // Flag ON: a unit pick is stored as building = its parent, unit = the
+    // unit (same shape as internal unit-level work orders). Flag OFF, or a
+    // building pick → stored exactly as before.
+    // Only when the parent is also in this owner's scope, so the request can
+    // never drop out of their own list (unit portfolios are not re-synced
+    // when a building moves portfolio).
+    let location = { building, unit: null };
+    if (UNIT_LEVEL_ASSIGNMENT) {
+      const picked = buildings.find((b) => String(b._id) === building);
+      const parentId = picked?.parentBuilding
+        ? String(picked.parentBuilding)
+        : null;
+      if (parentId && buildingIds.some((id) => String(id) === parentId)) {
+        location = { building: parentId, unit: building };
+      }
     }
 
     const defaultStatus = await WODynamicStatus.findOne({ isDefault: true })
@@ -499,7 +564,8 @@ exports.createOwnerWorkOrder = async (req, res) => {
         workOrderNumber: PENDING_NUMBER,
         workOrderType: "serviceRequest",
         category: input.category,
-        building,
+        building: location.building,
+        unit: location.unit,
         description: input.description,
         assignmentType: "unassigned", // no vendor is notified
         vendor: null,
@@ -516,14 +582,21 @@ exports.createOwnerWorkOrder = async (req, res) => {
         },
         // Upload only once the request is known to be valid
         afterValidate: async (doc) => {
-          if (req.file)
-            doc.fileUrl = await uploadFile(
-              req.file,
-              "uploads/Repair/workOrders",
-            );
+          if (req.file) {
+            const url = await uploadFile(req.file, "uploads/Repair/workOrders", {
+              uploadedBy: req.user._id,
+              actorId: req.impersonatedBy || req.user._id,
+            });
+            unsavedUrl = url;
+            // Single file → attachments[0]; fileUrl mirrors it
+            doc.attachments = [buildAttachment(req.file, url, req.user._id)];
+            syncFileUrl(doc);
+          }
         },
       },
     );
+
+    unsavedUrl = null;
 
     // Alert the Internal Team of the team that manages this building
     notifyOwnerRequestReviewers(workOrder).catch((e) =>
@@ -544,6 +617,7 @@ exports.createOwnerWorkOrder = async (req, res) => {
     );
   } catch (err) {
     discardUpload(req);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no request
     if (err.name === "ValidationError") {
       return sendError(
         res,
@@ -576,25 +650,39 @@ exports.updateOwnerWorkOrder = async (req, res) => {
       return sendError(res, input.error, 400);
     }
 
+    const { buildingIds } = await getOwnerDocumentScope(ownerId);
+
     // Cheap pre-check so we never upload a file for a request that can't change
-    const current = await WorkOrder.findOne(editableFilter(id, ownerId))
-      .select("fileUrl")
+    const current = await WorkOrder.findOne(
+      editableFilter(id, ownerId, buildingIds),
+    )
+      .select("fileUrl attachments")
       .lean();
     if (!current) {
       discardUpload(req);
-      return sendActionDenied(res, id, ownerId, "edit");
+      return sendActionDenied(res, id, ownerId, "edit", buildingIds);
     }
 
     if (req.file) {
-      newFileUrl = await uploadFile(req.file, "uploads/Repair/workOrders");
+      newFileUrl = await uploadFile(req.file, "uploads/Repair/workOrders", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
     }
 
     const $set = { category: input.category, description: input.description };
-    if (newFileUrl) $set.fileUrl = newFileUrl;
+    if (newFileUrl) {
+      // Replaces the fileUrl attachment in the same position; fileUrl mirrors attachments[0]
+      $set.attachments = replaceLegacyAttachment(
+        current,
+        buildAttachment(req.file, newFileUrl, ownerId),
+      );
+      $set.fileUrl = $set.attachments[0].url;
+    }
 
     // Atomic: fails if the team approved/rejected it in the meantime
     const updated = await WorkOrder.findOneAndUpdate(
-      editableFilter(id, ownerId),
+      editableFilter(id, ownerId, buildingIds),
       { $set },
       { new: true, runValidators: true },
     )
@@ -603,7 +691,7 @@ exports.updateOwnerWorkOrder = async (req, res) => {
 
     if (!updated) {
       if (newFileUrl) deleteFile(newFileUrl).catch(() => {});
-      return sendActionDenied(res, id, ownerId, "edit");
+      return sendActionDenied(res, id, ownerId, "edit", buildingIds);
     }
 
     // Replace succeeded → old file is no longer referenced
@@ -664,10 +752,11 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
       cancelReason: reason || null,
     };
     const SELECT = "workOrderNumber reviewStatus reviewedBy";
+    const { buildingIds } = await getOwnerDocumentScope(ownerId);
 
     // 1) Still waiting for approval → also mark the review as cancelled
     let wo = await WorkOrder.findOneAndUpdate(
-      { ...ownerBase(id, ownerId), reviewStatus: "pending_review" },
+      editableFilter(id, ownerId, buildingIds),
       { $set: { ...fields, reviewStatus: "cancelled" } },
       { new: true },
     )
@@ -678,7 +767,7 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
     if (!wo) {
       wo = await WorkOrder.findOneAndUpdate(
         {
-          ...ownerBase(id, ownerId),
+          ...ownerBase(id, ownerId, buildingIds),
           reviewStatus: "approved",
           vendor: null,
           assignmentType: "unassigned",
@@ -690,7 +779,7 @@ exports.cancelOwnerWorkOrder = async (req, res) => {
         .lean();
     }
 
-    if (!wo) return sendActionDenied(res, id, ownerId, "cancel");
+    if (!wo) return sendActionDenied(res, id, ownerId, "cancel", buildingIds);
 
     // Approvers no longer need to act on it
     resolveNotificationsForEntity(wo._id, ["OWNER_REQUEST_SUBMITTED"]).catch(
@@ -748,6 +837,10 @@ exports.reviewOwnerRequest = async (req, res) => {
       return sendError(res, "Please give a reason so the owner knows why", 400);
     }
 
+    // Team scope: only owner requests on the reviewer's team buildings
+    if (!(await findWorkOrderInScope(req, id, "_id")))
+      return sendError(res, "Work order not found", 404);
+
     const now = new Date();
     const update =
       action === "approve"
@@ -772,15 +865,15 @@ exports.reviewOwnerRequest = async (req, res) => {
           };
 
     // Atomic: only a request still awaiting approval can change
-    const wo = await WorkOrder.findOneAndUpdate(
+    const reviewed = await WorkOrder.findOneAndUpdate(
       { _id: id, reviewStatus: "pending_review" },
       update,
       { new: true },
     )
-      .select("workOrderNumber reviewStatus status createdBy")
+      .select("workOrderNumber reviewStatus status createdBy building")
       .lean();
 
-    if (!wo) {
+    if (!reviewed) {
       const current = await WorkOrder.findById(id)
         .select("reviewStatus")
         .lean();
@@ -794,26 +887,38 @@ exports.reviewOwnerRequest = async (req, res) => {
       );
     }
 
+    // building is only for the notification below, not for the response
+    const { building, ...wo } = reviewed;
+
     // Clear the "needs approval" alert for EVERY approver (popup or table, same result)
     resolveNotificationsForEntity(wo._id, ["OWNER_REQUEST_SUBMITTED"]).catch(
       (e) => console.error("Resolve owner request notifications failed:", e),
     );
 
-    createNotification({
-      user: wo.createdBy,
-      role: "Owner",
-      type: "OWNER_REQUEST_REVIEWED",
-      title:
-        action === "approve"
-          ? "Repair Request Approved"
-          : "Repair Request Not Approved",
-      message:
-        action === "approve"
-          ? `${wo.workOrderNumber} was approved and is being arranged.`
-          : `${wo.workOrderNumber} was not approved. Reason: ${notes}`,
-      entityType: "WorkOrder",
-      entityId: wo._id,
-    }).catch((e) => console.error("Owner review notification failed:", e));
+    // Only while the building is still in the owner's scope (Active portfolio)
+    getOwnerDocumentScope(wo.createdBy)
+      .then(({ buildingIds }) =>
+        isBuildingIn(buildingIds, building)
+          ? createNotification({
+              user: wo.createdBy,
+              role: "Owner",
+              type: "OWNER_REQUEST_REVIEWED",
+              title:
+                action === "approve"
+                  ? "Repair Request Approved"
+                  : "Repair Request Not Approved",
+              message:
+                action === "approve"
+                  ? `${wo.workOrderNumber} was approved and is being arranged.`
+                  : `${wo.workOrderNumber} was not approved. Reason: ${notes}`,
+              entityType: "WorkOrder",
+              entityId: wo._id,
+            })
+          : null,
+      )
+      .catch((e) =>
+        console.error("Owner review notification failed:", e?.name),
+      );
 
     return sendSuccess(
       res,

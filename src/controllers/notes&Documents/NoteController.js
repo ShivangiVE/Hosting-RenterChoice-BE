@@ -10,6 +10,50 @@ const {
   validateSourceRef,
   NOTE_SOURCE_TYPES,
 } = require("../../utils/noteSourceTypes");
+const AuditService = require("../../services/auditService");
+const { findContactInScope } = require("../../utils/contactCardScope");
+const {
+  getTeamIds,
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+} = require("../../utils/buildingScope");
+const {
+  REPAIR_SOURCE_TYPES,
+  repairEntityLabel,
+  ensureRepairEntityAccess,
+  canAccessRepairEntity,
+  canAccessLinkedRecord,
+  getRepairParent,
+} = require("../../utils/repairScope");
+
+const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
+const isInternalUser = (user) => !EXTERNAL_ROLES.includes(user.role);
+
+// "<Entity> not found" for entity types a vendor may not open
+const ENTITY_LABELS = { task: "Task", todo: "Todo", contact: "Contact" };
+
+// Contact source: invalid id → 400, missing / out of scope → 404
+const contactRejection = async (req, contactId) => {
+  if (!mongoose.isValidObjectId(contactId)) return ["Invalid contact id", 400];
+  if (!(await findContactInScope(req, contactId))) {
+    return ["Contact not found", 404];
+  }
+  return null;
+};
+const entityLabel = (type) =>
+  repairEntityLabel(type) || ENTITY_LABELS[type] || "Record";
+
+/** Vendor: own note, or a note on a WO / SA the vendor can access */
+const vendorCanReadNote = async (req, note) => {
+  const authorId = note.createdBy?._id || note.createdBy;
+  if (authorId && String(authorId) === String(req.user._id)) return true;
+  const parent = getRepairParent(note);
+  return (
+    Boolean(parent) &&
+    Boolean(getVendorEntityConfig(parent.sourceType)) &&
+    canAccessRepairEntity(req, parent.sourceType, parent.id)
+  );
+};
 
 // Create Note
 exports.createNote = async (req, res) => {
@@ -50,24 +94,28 @@ exports.createNote = async (req, res) => {
       return sendError(res, "Category not found", 404);
     }
 
-    // Validate building if provided
+    // Validate building if provided (must be in the caller's team scope)
     if (building) {
+      if (!(await ensureBuildingInScope(req, res, building))) return;
       const buildingExists = await Building.findById(building);
       if (!buildingExists) {
         return sendError(res, "Building not found", 404);
       }
     }
 
-    // Validate portfolio if provided
+    // Validate portfolio if provided (must be in the caller's team scope)
     if (portfolio) {
+      if (!(await ensurePortfolioInScope(req, res, portfolio))) return;
       const portfolioExists = await Portfolio.findById(portfolio);
       if (!portfolioExists) {
         return sendError(res, "Portfolio not found", 404);
       }
     }
 
-    // Validate Work order if provided
+    // Validate Work order if provided (must be in the caller's team scope)
     if (workOrder) {
+      if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrder)))
+        return;
       const workOrderExists = await WorkOrder.findById(workOrder);
       if (!workOrderExists) {
         return sendError(res, "Work order not found", 404);
@@ -78,6 +126,18 @@ exports.createNote = async (req, res) => {
     const sourceError = await validateSourceRef(sourceType, sourceId);
     if (sourceError) {
       return sendError(res, sourceError.message, sourceError.status);
+    }
+    // WO / SA / IR source must be in the caller's team scope
+    if (
+      REPAIR_SOURCE_TYPES.includes(sourceType) &&
+      !(await ensureRepairEntityAccess(req, res, sourceType, sourceId))
+    ) {
+      return;
+    }
+    // Contact source must be in the caller's team scope
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return sendError(res, ...rejected);
     }
 
     const note = await Note.create({
@@ -91,6 +151,7 @@ exports.createNote = async (req, res) => {
       sourceId: sourceId || workOrder || undefined,
       createdBy: req.user._id,
     });
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "created", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" added`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate the created note with all details
     await note.populate([
@@ -127,6 +188,10 @@ exports.internalCreateNoteForWorkOrder = async (req, res) => {
       return sendError(res, "Category is required", 400);
     }
 
+    // Work order must be in the caller's team scope
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
+
     // Check Work Order exists
     const workOrder = await WorkOrder.findById(workOrderId);
     if (!workOrder) {
@@ -149,6 +214,7 @@ exports.internalCreateNoteForWorkOrder = async (req, res) => {
       portfolio: workOrder.portfolio || null,
       createdBy: req.user._id,
     });
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "created", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" added to work order ${workOrder.workOrderNumber}`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate response
     await note.populate([
@@ -338,6 +404,10 @@ exports.getNotes = async (req, res) => {
       filter.$or = [{ subject: regex }, { description: regex }];
     }
 
+    // Team scope: notes created by the caller's team (Admin unscoped)
+    const teamIds = await getTeamIds(req.user);
+    if (teamIds !== null) filter.createdBy = { $in: teamIds };
+
     // Fetch notes with pagination
     const [notes, total] = await Promise.all([
       Note.find(filter)
@@ -376,6 +446,7 @@ exports.getNotesByBuilding = async (req, res) => {
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
     }
+    if (!(await ensureBuildingInScope(req, res, buildingId))) return;
 
     let filter = { building: buildingId };
 
@@ -438,6 +509,8 @@ exports.getNotesByPortfolio = async (req, res) => {
       return sendError(res, "Portfolio ID is required", 400);
     }
 
+    if (!(await ensurePortfolioInScope(req, res, portfolioId))) return;
+
     let filter = { portfolio: portfolioId };
 
     // Category filter
@@ -495,6 +568,10 @@ exports.getNotesByWorkOrder = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const { category, startDate, endDate } = req.query;
+
+    // Parent work order: internal team scope / vendor rule
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
 
     let filter = { workOrder: workOrderId };
 
@@ -559,6 +636,22 @@ exports.getNotesByEntity = async (req, res) => {
     if (sourceType === "company" && req.user.role === "Vendor") {
       return sendError(res, "You are not allowed to view these notes", 403);
     }
+    // Vendors: only their entity types (work order / service agreement)
+    if (req.user.role === "Vendor" && !getVendorEntityConfig(sourceType)) {
+      return sendError(res, `${entityLabel(sourceType)} not found`, 404);
+    }
+    // WO / SA / IR parent: internal team scope / vendor rule
+    if (
+      REPAIR_SOURCE_TYPES.includes(sourceType) &&
+      !(await ensureRepairEntityAccess(req, res, sourceType, sourceId))
+    ) {
+      return;
+    }
+    // Contact: team scope (same rule as the Contacts list)
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return sendError(res, ...rejected);
+    }
 
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 10;
@@ -616,6 +709,15 @@ exports.getNoteById = async (req, res) => {
       return sendError(res, "Note not found", 404);
     }
 
+    // Internal users: the note's parent must be in scope
+    if (isInternalUser(req.user) && !(await canAccessLinkedRecord(req, note))) {
+      return sendError(res, "Note not found", 404);
+    }
+    // Vendors: own note, or a note on a WO / SA they can access
+    if (req.user.role === "Vendor" && !(await vendorCanReadNote(req, note))) {
+      return sendError(res, "Note not found", 404);
+    }
+
     return sendSuccess(res, "Note fetched successfully", { note });
   } catch (err) {
     console.error("Error fetching note:", err);
@@ -650,6 +752,18 @@ exports.updateNote = async (req, res) => {
     }
 
     const { subject, description, category, building, portfolio } = req.body;
+
+    // Team scope (internal users): the note's current parent (WO / SA / IR,
+    // else building / portfolio) must be in scope, and so must any new
+    // building / portfolio being set
+    if (req.user.role !== "Vendor") {
+      if (!(await canAccessLinkedRecord(req, note))) {
+        return sendError(res, "Note not found", 404);
+      }
+      if (building && !(await ensureBuildingInScope(req, res, building))) return;
+      if (portfolio && !(await ensurePortfolioInScope(req, res, portfolio)))
+        return;
+    }
 
     // Check if category exists (if being updated)
     if (category) {
@@ -687,6 +801,7 @@ exports.updateNote = async (req, res) => {
     if (description) note.description = description.trim();
 
     await note.save();
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "updated", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" updated`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate updated note
     await note.populate([
@@ -720,7 +835,13 @@ exports.deleteNote = async (req, res) => {
       return sendError(res, "You are not allowed to delete this note", 403);
     }
 
+    // Internal users: the note's parent must be in scope (vendor unchanged)
+    if (isInternalUser(req.user) && !(await canAccessLinkedRecord(req, note))) {
+      return sendError(res, "Note not found", 404);
+    }
+
     await note.deleteOne();
+    if (note.building || note.portfolio) AuditService.logActivity({ entityType: "note", entityId: note._id, action: "deleted", actionDetails: `Note "${String(note.subject || "").slice(0, 80)}" deleted`, buildingId: note.building, portfolioId: note.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Note deleted successfully");
   } catch (err) {

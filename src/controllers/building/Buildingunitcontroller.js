@@ -1,6 +1,8 @@
 const Building = require("../../models/Building");
 const AuditService = require("../../services/auditService");
 const { sendError, sendSuccess } = require("../../utils/response");
+const { validateAgainstTemplate } = require("./buildingPortfolioController");
+const { ensureBuildingInScope } = require("../../utils/buildingScope");
 
 /**
  * Auto-generates the next sequential unit number for a parent building
@@ -39,6 +41,9 @@ const generateNextUnitNumber = async (parentId) => {
 exports.createUnit = async (req, res) => {
   try {
     const { id: parentId } = req.params;
+
+    // Parent building must be in the caller's team scope
+    if (!(await ensureBuildingInScope(req, res, parentId))) return;
 
     const parent = await Building.findById(parentId);
     if (!parent) return sendError(res, "Parent building not found", 404);
@@ -84,7 +89,6 @@ exports.createUnit = async (req, res) => {
 
     const inheritedFormData = {
       address: parent.formData?.address || "",
-      fullAddress: parent.formData?.fullAddress || "",
       city: parent.formData?.city || "",
       buildingType: parent.formData?.buildingType || "",
     };
@@ -129,6 +133,8 @@ exports.createUnit = async (req, res) => {
 exports.getUnitsByBuilding = async (req, res) => {
   try {
     const { id: parentId } = req.params;
+
+    if (!(await ensureBuildingInScope(req, res, parentId))) return;
 
     const parent = await Building.findById(parentId);
     if (!parent) return sendError(res, "Building not found", 404);

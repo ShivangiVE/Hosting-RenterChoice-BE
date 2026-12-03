@@ -5,6 +5,7 @@ const {
   createBuilding,
   createPortfolio,
   getBuildingDetails,
+  getBuildingOwners,
   getPortfolioDetails,
   getAllBuildings,
   getAllPortfolios,
@@ -72,6 +73,13 @@ router.get(
 );
 
 router.get(
+  "/building/:id/owners",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getBuildingOwners,
+);
+
+router.get(
   "/building/:id",
   protect,
   authorize(...ALLOWED_INTERNAL_ROLES),
@@ -101,9 +109,19 @@ router.delete(
 );
 
 // Dynamic Inspection and Marketing Data Routes
-router.get("/building/:id/with-inspection", protect, getBuildingWithInspection);
+router.get(
+  "/building/:id/with-inspection",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getBuildingWithInspection,
+);
 
-router.get("/building/:id/with-marketing", protect, getBuildingWithMarketing);
+router.get(
+  "/building/:id/with-marketing",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getBuildingWithMarketing,
+);
 
 // Update only building inspection data
 router.put(
@@ -129,10 +147,25 @@ router.post(
   createPortfolio,
 );
 // Get all portfolios
-router.get("/portfolios", protect, getAllPortfolios);
+router.get(
+  "/portfolios",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getAllPortfolios,
+);
 // Get portfolio names/abbreviations only (for dropdowns & filters)
-router.get("/portfoliolist", protect, getPortfoliosList);
-router.get("/portfolio/:id", protect, getPortfolioDetails);
+router.get(
+  "/portfoliolist",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getPortfoliosList,
+);
+router.get(
+  "/portfolio/:id",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getPortfolioDetails,
+);
 
 // Update Portfolio
 router.put(
@@ -176,12 +209,23 @@ router.delete(
 router.get(
   "/portfolio/:portfolioId/buildings",
   protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
   getBuildingsByPortfolio,
 );
 
-router.get("/portfolio/:id/stats", protect, getPortfolioStats);
+router.get(
+  "/portfolio/:id/stats",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getPortfolioStats,
+);
 
-router.get("/buildings/:id/stats", protect, getBuildingStats);
+router.get(
+  "/buildings/:id/stats",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getBuildingStats,
+);
 
 // ========================= Portfolio Owners =========================
 router.post(

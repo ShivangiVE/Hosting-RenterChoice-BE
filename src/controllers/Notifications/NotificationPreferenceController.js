@@ -25,7 +25,7 @@ exports.getMyPreferences = async (req, res) => {
 
 exports.updateMyPreferences = async (req, res) => {
   try {
-    const pref = await updatePreferences(req.user._id, req.body.categories);
+    const pref = await updatePreferences(req.user._id, req.body?.categories);
     return sendSuccess(res, "Preferences updated", pref);
   } catch (err) {
     return res.status(err.statusCode || 500).json({

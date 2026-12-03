@@ -1,26 +1,14 @@
-const nodemailer = require("nodemailer");
-const User = require("../models/User");
+const { INVITE_TTL_DAYS } = require("../utils/inviteToken");
+const { maskEmail, scrubSensitive } = require("../utils/maskEmail");
 
-const transporter = nodemailer.createTransport({
-  service: "Gmail",
-  port: 465,        // ← change from 587 to 465 for staging
-  secure: true,   // staging
-  connectionTimeout: 60000,  // 60s — survives cold start--staging
-  greetingTimeout: 30000,    // 30s --staging
-  socketTimeout: 60000,      // 60s --staging
-  auth: {
-    user: "renterchoicestaging@gmail.com",
-    pass: "divjedlizvqgtbnf",
-  },
-});
-console.log("process.env.EMAIL_USER ",transporter)
-// Nodemailer transporter
+// Pooled transporter + sender, chosen by EMAIL_PROVIDER (gmail | ses | smtp)
+const { transporter, from } = require("./email/transport");
 
 // Base email sender function
 const sendEmail = async (to, subject, text, html) => {
   try {
     const mailOptions = {
-      from: `"Renters Choice" <${process.env.EMAIL_USER}>`,
+      from,
       to,
       subject,
       text,
@@ -28,10 +16,17 @@ const sendEmail = async (to, subject, text, html) => {
     };
 
     await transporter.sendMail(mailOptions);
-    console.log(`Email sent to ${to}`);
+    console.log(`Email sent to ${maskEmail(to)}`);
+     console.log(`text sent to ${text}`);
   } catch (error) {
-    console.error("Email sending failed:", error);
-    throw new Error("Email sending failed");
+    const safeMsg = scrubSensitive(error?.message || String(error));
+    const code = error?.code
+      ? ` [${error.code}${error?.responseCode ? " " + error.responseCode : ""}]`
+      : "";
+    console.error("Email sending failed:" + code, safeMsg);
+    const e = new Error("Email sending failed");
+    e.cause = new Error(safeMsg + code);
+    throw e;
   }
 };
 
@@ -140,7 +135,7 @@ If access should be restored, reactivate ${isPlural ? "them" : "it"} from the Po
 };
 
 // Invitation for a newly created Brokerage Admin / Team Admin
-// (link is single-use and expires in 72 hours)
+// (link is single-use and expires in INVITE_TTL_DAYS (90) days)
 const sendTeamAdminInviteEmail = async ({
   to,
   name,
@@ -155,7 +150,7 @@ Hi ${name},
 
 You have been added as ${roleLabel} for ${teamName} on Renters Choice.
 
-Set your password using the link below (valid for 72 hours, can be used once):
+Set your password using the link below (valid for ${INVITE_TTL_DAYS} days, can be used once):
 ${link}
 
 If you weren't expecting this email, you can ignore it.
@@ -166,7 +161,7 @@ If you weren't expecting this email, you can ignore it.
       <p>Hi ${escapeHtml(name)},</p>
       <p>You have been added as <strong>${escapeHtml(roleLabel)}</strong> for
         <strong>${escapeHtml(teamName)}</strong> on Renters Choice.</p>
-      <p>Click the button below to set your password. This link is valid for 72 hours and can be used once.</p>
+      <p>Click the button below to set your password. This link is valid for ${INVITE_TTL_DAYS} days and can be used once.</p>
       <p style="margin:24px 0">
         <a href="${escapeHtml(link)}"
            style="background:#018898;color:#ffffff;padding:12px 24px;border-radius:24px;text-decoration:none;font-weight:600">
@@ -310,6 +305,54 @@ If you didn't request this, you can ignore this email — your password won't ch
   await sendEmail(to, subject, text, html);
 };
 
+// Admin force reset / reset link — single-use link, valid expiresInHours (72)
+// required: false → admin sent a link only; the current password still works
+const sendForceResetEmail = async ({
+  to,
+  name,
+  link,
+  expiresInHours = 72,
+  required = true,
+}) => {
+  const hours = Number(expiresInHours) || 72;
+  const subject = required
+    ? "Action required: set a new Renters Choice password"
+    : "Set a new Renters Choice password";
+  const intro = required
+    ? "For security reasons, you need to set a new password for your Renters Choice account before you can sign in again."
+    : "Your administrator has sent you a link to set a new password for your Renters Choice account. Your current password keeps working until you change it.";
+
+  const text = `
+Hi ${name || "there"},
+
+${intro}
+
+Set your new password using the link below (valid for ${hours} hours, can be used once):
+${link}
+
+If the link has expired, open the Renters Choice sign-in page and request a new reset link.
+If you have any questions, contact your administrator.
+  `;
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;font-size:15px;color:#282932;line-height:1.5">
+      <p>Hi ${escapeHtml(name || "there")},</p>
+      <p>${escapeHtml(intro)}</p>
+      <p style="margin:24px 0">
+        <a href="${escapeHtml(link)}"
+           style="background:#018898;color:#ffffff;padding:12px 24px;border-radius:24px;text-decoration:none;font-weight:600">
+          Set a new password
+        </a>
+      </p>
+      <p style="font-size:13px;color:#6B7280">This link is valid for ${hours} hours and can be used once. If it has expired, open the Renters Choice sign-in page and request a new reset link.</p>
+      <p style="font-size:13px;color:#6B7280">If the button doesn't work, copy this link into your browser:<br/>${escapeHtml(link)}</p>
+      <p style="font-size:13px;color:#6B7280">If you have any questions, contact your administrator.</p>
+    </div>
+  `;
+
+  await sendEmail(to, subject, text, html);
+};
+
 // Security notice after any successful password reset
 const sendPasswordChangedEmail = async ({ to, name }) => {
   const subject = "Your Renters Choice password was changed";
@@ -337,4 +380,5 @@ module.exports = {
   sendTeamAdminInviteEmail,
   sendOwnerPortfolioInviteEmail,
   sendOwnerAddedToPortfolioEmail,
+  sendForceResetEmail,
 };

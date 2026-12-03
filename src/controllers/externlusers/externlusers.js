@@ -5,14 +5,23 @@ const supportContactService = require("../../services/supportContactService");
 const AuditService = require("../../services/auditService");
 const profileService = require("../../services/profileService");
 const Building = require("../../models/Building");
+const Company = require("../../models/ContactCards/Company");
+const { getCompanyScopeFilter } = require("../../utils/contactCardScope");
 const {
   notifyOwnerLinkedPortfolio,
 } = require("../../services/portfolioNotificationService");
 
-// Get all vendors
+// Get all vendors — only vendors of companies in the caller's team scope
+// (Admin unscoped, same rule as the Companies module)
 exports.getVendors = async (req, res) => {
   try {
-    const vendors = await User.find({ role: "Vendor" }).select(
+    const scopeFilter = await getCompanyScopeFilter(req.user);
+    const query = { role: "Vendor" };
+    if (scopeFilter) {
+      query.company = { $in: await Company.distinct("_id", scopeFilter) };
+    }
+
+    const vendors = await User.find(query).select(
       "_id companyName technicianName email",
     );
 

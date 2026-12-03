@@ -9,6 +9,15 @@ const {
   getFileViewUrl,
 } = require("../../utils/storageService");
 const { sendError, sendSuccess } = require("../../utils/response");
+const { withVendorAttachmentAccess } = require("../../utils/vendorGuards");
+const {
+  toKey: toFileKey,
+  signFileUrl,
+  canAccessInvoice,
+  logAccessDecision,
+} = require("../../utils/fileAccess");
+const { isEnforced } = require("../../config/featureFlags");
+const { scanGate, sendScanBlock } = require("../../utils/malwareScan");
 const { completeWorkOrder } = require("../../domain/workOrderState");
 const {
   resolveReminders,
@@ -29,6 +38,18 @@ const {
   verifyInvoiceFileSignature,
 } = require("../../utils/fileSignatureValidator");
 const fs = require("fs/promises");
+const { resolveCompanyId } = require("../../utils/companyScope");
+const AuditService = require("../../services/auditService");
+
+// Removes the multer temp file; a missing file is fine, other errors are only logged
+const discardTempFile = async (file) => {
+  if (!file?.path) return;
+  await fs.unlink(file.path).catch((err) => {
+    if (err.code !== "ENOENT") {
+      console.error("Invoice temp file cleanup failed:", err.code || err.message);
+    }
+  });
+};
 
 exports.createInvoiceDraft = async (req, res) => {
   let fileUrl;
@@ -37,16 +58,21 @@ exports.createInvoiceDraft = async (req, res) => {
     if (!req.file) return sendError(res, "Invoice file is required", 400);
 
     const workOrder = await WorkOrder.findById(id);
-    if (!workOrder) return sendError(res, "Work order not found", 404);
+    if (!workOrder) {
+      await discardTempFile(req.file);
+      return sendError(res, "Work order not found", 404);
+    }
 
     if (
       req.user.role === "Vendor" &&
       workOrder.vendor?.toString() !== req.user._id.toString()
     ) {
+      await discardTempFile(req.file);
       return sendError(res, "Not authorized", 403);
     }
 
     if (workOrder.invoiceUploaded) {
+      await discardTempFile(req.file);
       return sendError(
         res,
         "An invoice has already been uploaded for this work order",
@@ -61,11 +87,15 @@ exports.createInvoiceDraft = async (req, res) => {
       return sendError(res, sigErr.message, sigErr.statusCode || 400);
     }
 
-    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices");
-
+    // Extract from the multer temp file BEFORE uploadFile (S3 mode deletes it)
     const extracted = await extractInvoiceData({
       filePath: req.file.path,
       mimeType: req.file.mimetype,
+    });
+
+    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
     });
 
     const invoice = await Invoice.create({
@@ -91,6 +121,8 @@ exports.createInvoiceDraft = async (req, res) => {
     if (fileUrl) {
       await deleteFile(fileUrl).catch(() => {});
     }
+    // Multer temp file (extraction / upload failed before uploadFile removed it)
+    await discardTempFile(req.file);
     return sendError(res, err.message || "Invoice extraction failed", 500);
   }
 };
@@ -102,17 +134,21 @@ exports.createServiceAgreementInvoiceDraft = async (req, res) => {
     if (!req.file) return sendError(res, "Invoice file is required", 400);
 
     const serviceAgreement = await ServiceAgreement.findById(id);
-    if (!serviceAgreement)
+    if (!serviceAgreement) {
+      await discardTempFile(req.file);
       return sendError(res, "Service agreement not found", 404);
+    }
 
     if (
       req.user.role === "Vendor" &&
       serviceAgreement.vendor?.toString() !== req.user._id.toString()
     ) {
+      await discardTempFile(req.file);
       return sendError(res, "Not authorized", 403);
     }
 
     if (serviceAgreement.vendorResponse !== "accepted") {
+      await discardTempFile(req.file);
       return sendError(
         res,
         "You must accept this service agreement before uploading invoices",
@@ -127,11 +163,15 @@ exports.createServiceAgreementInvoiceDraft = async (req, res) => {
       return sendError(res, sigErr.message, sigErr.statusCode || 400);
     }
 
-    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices");
-
+    // Extract from the multer temp file BEFORE uploadFile (S3 mode deletes it)
     const extracted = await extractInvoiceData({
       filePath: req.file.path,
       mimeType: req.file.mimetype,
+    });
+
+    fileUrl = await uploadFile(req.file, "uploads/Repair/invoices", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
     });
 
     const invoice = await Invoice.create({
@@ -154,6 +194,8 @@ exports.createServiceAgreementInvoiceDraft = async (req, res) => {
     if (fileUrl) {
       await deleteFile(fileUrl).catch(() => {});
     }
+    // Multer temp file (extraction / upload failed before uploadFile removed it)
+    await discardTempFile(req.file);
     return sendError(res, err.message || "Invoice extraction failed", 500);
   }
 };
@@ -244,6 +286,7 @@ exports.finalizeInvoiceLater = async (req, res) => {
       validateKey: false,
     });
     await workOrder.save();
+    AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber}${workOrder.building?.formData?.address ? ` — ${workOrder.building.formData.address}` : ""}`, buildingId: workOrder.building?._id, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     await notifyInternalUsers({
       eventType: "INVOICE_UPLOADED",
@@ -258,7 +301,9 @@ exports.finalizeInvoiceLater = async (req, res) => {
       "INVOICE_UPLOAD_PENDING",
     );
 
-    return sendSuccess(res, "Invoice uploaded successfully", { workOrder });
+    return sendSuccess(res, "Invoice uploaded successfully", {
+      workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
+    });
   } catch (err) {
     return sendError(res, err.message || "Failed to finalize invoice", 500);
   }
@@ -324,6 +369,7 @@ exports.finalizeServiceAgreementInvoice = async (req, res) => {
     serviceAgreement.lastInvoiceUploadedAt = new Date();
     serviceAgreement.invoiceDocuments.push(doc._id);
     await serviceAgreement.save();
+    AuditService.logActivity({ entityType: "service_agreement", entityId: serviceAgreement._id, action: "uploaded", actionDetails: `Invoice uploaded for service agreement ${serviceAgreement.serviceAgreementNumber}`, buildingId: serviceAgreement.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     invoice.status = "posted";
     await invoice.save();
@@ -337,7 +383,11 @@ exports.finalizeServiceAgreementInvoice = async (req, res) => {
     }).catch(console.error);
 
     return sendSuccess(res, "Invoice uploaded successfully", {
-      serviceAgreement,
+      serviceAgreement: withVendorAttachmentAccess(
+        req.user,
+        serviceAgreement,
+        "serviceAgreement",
+      ),
     });
   } catch (err) {
     return sendError(
@@ -353,7 +403,7 @@ exports.getInvoiceFileUrl = async (req, res) => {
     const { invoiceId } = req.params;
 
     const invoice = await Invoice.findById(invoiceId).select(
-      "fileUrl vendor workOrder",
+      "fileUrl vendor workOrder serviceAgreement originalFileName mimeType",
     );
     if (!invoice) return sendError(res, "Invoice not found", 404);
 
@@ -365,7 +415,36 @@ exports.getInvoiceFileUrl = async (req, res) => {
       return sendError(res, "Not authorized", 403);
     }
 
-    const url = await getFileViewUrl(invoice.fileUrl);
+    // Internal: parent WO / SA must be in the caller's team scope.
+    // "Repair/invoices" not enforced → logged only (same as /api/files/access).
+    if (req.user.role !== "Vendor" && !(await canAccessInvoice(req, invoice))) {
+      const enforced = isEnforced("Repair/invoices");
+      logAccessDecision(
+        req,
+        {
+          folder: "Repair/invoices",
+          recordType: "invoice",
+          reason: "out_of_scope",
+        },
+        enforced,
+      );
+      if (enforced) return sendError(res, "Invoice not found", 404);
+    }
+
+    // Virus scan (after the access check)
+    const gate = await scanGate(invoice.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
+
+    // Short-lived signed link; a legacy full S3 URL keeps the old signer
+    const key = toFileKey(invoice.fileUrl);
+    const url = key
+      ? (
+          await signFileUrl(key, {
+            name: invoice.originalFileName,
+            mimeType: invoice.mimeType,
+          })
+        ).url
+      : await getFileViewUrl(invoice.fileUrl);
     if (!url) return sendError(res, "No invoice file available", 404);
 
     return sendSuccess(res, "Invoice file URL generated", { url });

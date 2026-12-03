@@ -1,5 +1,16 @@
 const mongoose = require("mongoose");
 
+// Uploaded file (up to 5 per agreement; fileUrl mirrors the first one)
+const attachmentSchema = new mongoose.Schema({
+  url: { type: String, required: true },
+  key: { type: String },
+  name: { type: String },
+  mimeType: { type: String },
+  size: { type: Number },
+  uploadedAt: { type: Date },
+  uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+});
+
 const vendorResponseSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
@@ -87,6 +98,12 @@ const serviceAgreementSchema = new mongoose.Schema(
       ref: "Building",
       required: true,
     },
+    // Optional unit inside a multi-unit `building` (building stays the parent)
+    unit: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
     description: { type: String, required: true },
 
     startDate: { type: Date, required: true },
@@ -127,6 +144,7 @@ const serviceAgreementSchema = new mongoose.Schema(
     reassignedAt: { type: Date },
     reassignedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     fileUrl: { type: String },
+    attachments: { type: [attachmentSchema], default: [] },
     status: {
       type: String,
       enum: ["open", "closed"],
@@ -154,5 +172,12 @@ const serviceAgreementSchema = new mongoose.Schema(
 
 serviceAgreementSchema.index({ recurringGroupId: 1, cycleNumber: 1 });
 serviceAgreementSchema.index({ building: 1, status: 1, createdAt: -1 });
+serviceAgreementSchema.index(
+  { unit: 1, status: 1, createdAt: -1 },
+  { partialFilterExpression: { unit: { $type: "objectId" } } },
+);
+// File access: stored URL → record (utils/fileAccess)
+serviceAgreementSchema.index({ "attachments.url": 1 });
+serviceAgreementSchema.index({ fileUrl: 1 }, { sparse: true });
 
 module.exports = mongoose.model("ServiceAgreement", serviceAgreementSchema);

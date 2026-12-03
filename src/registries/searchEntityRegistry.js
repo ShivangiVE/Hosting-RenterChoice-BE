@@ -65,6 +65,7 @@ const {
   ALLOWED_INTERNAL_ROLES,
 } = require("../constants/roles");
 const resolveTeamUserIds = require("../utils/resolveTeamUserIds");
+const { getContactCardScope } = require("../utils/contactCardScope");
 
 /**
  * Row-level scope shared by WorkOrder / InspectionRequest / Task / Todo —
@@ -91,12 +92,45 @@ const createdByOnlyScope = async (req) => {
 };
 
 /**
- * No row-level restriction beyond the role gate. Confirmed accurate for
- * Contact/Company — getContactsList / listCompanies genuinely don't call
- * resolveTeamUserIds or filter by createdBy anywhere; every internal role
- * that can reach those routes sees every contact/company today.
+ * No row-level restriction beyond the role gate. Not used by any entry at
+ * the moment — Contact/Company are team-scoped below (Contacts Phase 1 rule).
  */
 const noRowScope = async () => ({});
+
+/**
+ * Contacts-module team scope (same rule as getContactsList / listCompanies),
+ * computed once per request and shared by the Contact and Company entries.
+ * The promise is cached, so Admin's null result is not recomputed either.
+ */
+const getCachedContactScope = (req) => {
+  req._contactCardScope ??= getContactCardScope(req.user);
+  return req._contactCardScope;
+};
+
+// getContactCardScope returns null for Admin (= no restriction). In this
+// registry null means "sees NONE", so map it to {} — never return null here.
+const contactRowScope = async (req) =>
+  (await getCachedContactScope(req))?.contactFilter || {};
+
+const companyRowScope = async (req) =>
+  (await getCachedContactScope(req))?.companyFilter || {};
+
+// $project expression: trimmed `address`, or `fallback` when address is
+// missing/non-string/blank ($ifNull alone treats "" as a value).
+const addressOr = (addressPath, fallback) => ({
+  $let: {
+    vars: {
+      a: {
+        $cond: [
+          { $eq: [{ $type: addressPath }, "string"] },
+          { $trim: { input: addressPath } },
+          "",
+        ],
+      },
+    },
+    in: { $cond: [{ $eq: ["$$a", ""] }, fallback, "$$a"] },
+  },
+});
 
 const searchEntityRegistry = {
   WorkOrder: {
@@ -109,6 +143,7 @@ const searchEntityRegistry = {
         { workOrderNumber: regex },
         { description: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [
@@ -141,6 +176,7 @@ const searchEntityRegistry = {
         { serviceAgreementNumber: regex },
         { description: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [
@@ -177,6 +213,7 @@ const searchEntityRegistry = {
         { inspectionNumber: regex },
         { inspectionType: regex },
         { building: { $in: ctx.buildingIds } },
+        { unit: { $in: ctx.buildingIds } },
       ],
     }),
     lookups: [
@@ -248,13 +285,9 @@ const searchEntityRegistry = {
       ],
     }),
     project: {
-      title: {
-        $ifNull: [
-          "$formData.fullAddress",
-          { $ifNull: ["$formData.address", "$buildingAbbreviation"] },
-        ],
-      },
+      title: addressOr("$formData.address", "$buildingAbbreviation"),
       // subtitle: "$formData.city",
+      buildingType: "$formData.buildingType",
     },
     buildRoute: (doc) => `/buildings/${doc._id}`,
   },
@@ -303,17 +336,10 @@ const searchEntityRegistry = {
     ],
     project: {
       title: "$unitNumber",
-      subtitle: {
-        $ifNull: [
-          "$_parentBuilding.formData.fullAddress",
-          {
-            $ifNull: [
-              "$_parentBuilding.formData.address",
-              "$_parentBuilding.buildingAbbreviation",
-            ],
-          },
-        ],
-      },
+      subtitle: addressOr(
+        "$_parentBuilding.formData.address",
+        "$_parentBuilding.buildingAbbreviation",
+      ),
     },
 
     buildRoute: (doc) => `/buildings/units/${doc._id}`,
@@ -322,9 +348,10 @@ const searchEntityRegistry = {
   Contact: {
     model: Contact,
     label: "Contact",
-    // getContactsList has no row-level scoping today — matched here.
-    allowedRoles: (role) => ALLOWED_INTERNAL_ROLES.includes(role),
-    buildScope: noRowScope,
+    // Same roles + team scope as the Contacts module (contactCardRoutes /
+    // getContactsList). WORK_ORDER_ROLES = Admin, OfficeAdmin, ...TEAM_ROLES.
+    allowedRoles: (role) => WORK_ORDER_ROLES.includes(role),
+    buildScope: contactRowScope,
     buildSearchMatch: (regex) => ({
       $or: [
         { preferredName: regex },
@@ -342,9 +369,10 @@ const searchEntityRegistry = {
   Company: {
     model: Company,
     label: "Company",
-    // listCompanies/getCompaniesList has no row-level scoping today — matched here.
-    allowedRoles: (role) => ALLOWED_INTERNAL_ROLES.includes(role),
-    buildScope: noRowScope,
+    // Same roles + team scope as the Companies module (companyRoutes /
+    // listCompanies). WORK_ORDER_ROLES = Admin, OfficeAdmin, ...TEAM_ROLES.
+    allowedRoles: (role) => WORK_ORDER_ROLES.includes(role),
+    buildScope: companyRowScope,
     buildSearchMatch: (regex) => ({
       $or: [
         { companyName: regex },

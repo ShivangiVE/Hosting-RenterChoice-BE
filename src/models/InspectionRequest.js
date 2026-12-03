@@ -9,6 +9,12 @@ const inspectionRequestSchema = new mongoose.Schema(
       ref: "Building",
       required: true,
     },
+    // Optional unit inside a multi-unit `building` (building stays the parent)
+    unit: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Building",
+      default: null,
+    },
     notes: { type: String },
     assignedTo: {
       type: mongoose.Schema.Types.ObjectId,
@@ -48,6 +54,11 @@ const inspectionRequestSchema = new mongoose.Schema(
     reopenedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
   },
   { timestamps: true },
+);
+
+inspectionRequestSchema.index(
+  { unit: 1, status: 1, createdAt: -1 },
+  { partialFilterExpression: { unit: { $type: "objectId" } } },
 );
 
 inspectionRequestSchema.pre("save", function (next) {

@@ -97,5 +97,6 @@ documentSchema.index({ createdAt: -1 });
 documentSchema.index({ fileType: 1 });
 documentSchema.index({ publishedToOwner: 1, portfolio: 1, createdAt: -1 });
 documentSchema.index({ publishedToOwner: 1, building: 1, createdAt: -1 });
+documentSchema.index({ fileUrl: 1 }); // file access: stored URL → record
 
 module.exports = mongoose.model("Document", documentSchema);

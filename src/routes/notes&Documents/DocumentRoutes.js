@@ -52,7 +52,7 @@ router.post(
 );
 
 // Get all documents
-router.get("/", protect, authorize(...ALLOWED_ROLES), getDocuments);
+router.get("/", protect, authorize("Admin"), getDocuments);
 
 router.get("/owner", protect, authorize("Owner"), getOwnerDocuments);
 

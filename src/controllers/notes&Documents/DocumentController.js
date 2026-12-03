@@ -23,6 +23,40 @@ const {
 } = require("../../utils/noteSourceTypes");
 const { resolveCompanyId } = require("../../utils/companyScope");
 const AuditService = require("../../services/auditService");
+const { findContactInScope } = require("../../utils/contactCardScope");
+const {
+  getTeamIds,
+  isBuildingInScope,
+  isPortfolioInScope,
+  ensureBuildingInScope,
+  ensurePortfolioInScope,
+} = require("../../utils/buildingScope");
+const {
+  REPAIR_SOURCE_TYPES,
+  repairEntityLabel,
+  canAccessRepairEntity,
+  ensureRepairEntityAccess,
+  canAccessLinkedRecord,
+} = require("../../utils/repairScope");
+const { toKey: toFileKey, signFileUrl } = require("../../utils/fileAccess");
+const { scanGate, sendScanBlock } = require("../../utils/malwareScan");
+
+const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
+const isInternalUser = (user) => !EXTERNAL_ROLES.includes(user.role);
+
+// "<Entity> not found" for entity types a vendor may not open
+const ENTITY_LABELS = { task: "Task", todo: "Todo", contact: "Contact" };
+
+// Contact source: invalid id → 400, missing / out of scope → 404
+const contactRejection = async (req, contactId) => {
+  if (!mongoose.isValidObjectId(contactId)) return ["Invalid contact id", 400];
+  if (!(await findContactInScope(req, contactId))) {
+    return ["Contact not found", 404];
+  }
+  return null;
+};
+const entityLabel = (type) =>
+  repairEntityLabel(type) || ENTITY_LABELS[type] || "Record";
 const {
   ownerCanAccessDocument,
   getOwnerDocumentScope,
@@ -30,6 +64,7 @@ const {
 
 // Upload multiple documents
 exports.uploadDocuments = async (req, res) => {
+  let unsavedUrl = null;
   try {
     if (!req.files || req.files.length === 0) {
       return sendError(res, "No files uploaded", 400);
@@ -37,6 +72,29 @@ exports.uploadDocuments = async (req, res) => {
 
     const { building, portfolio, documents, workOrder, sourceType, sourceId } =
       req.body;
+
+    // Team scope: building / portfolio must be in the caller's scope
+    // (multer already wrote the files — remove them on rejection)
+    const rejectUpload = (message, code) => {
+      req.files.forEach((file) => fs.unlinkSync(file.path));
+      return sendError(res, message, code);
+    };
+    if (building) {
+      if (!mongoose.isValidObjectId(building)) {
+        return rejectUpload("Invalid building id", 400);
+      }
+      if (!(await isBuildingInScope(req.user, building))) {
+        return rejectUpload("Building not found", 404);
+      }
+    }
+    if (portfolio) {
+      if (!mongoose.isValidObjectId(portfolio)) {
+        return rejectUpload("Invalid portfolio id", 400);
+      }
+      if (!(await isPortfolioInScope(req.user, portfolio))) {
+        return rejectUpload("Portfolio not found", 404);
+      }
+    }
 
     // Validate building if provided
     if (building) {
@@ -60,8 +118,23 @@ exports.uploadDocuments = async (req, res) => {
       }
     }
 
-    // Validate workorder if provided
+    // WO / SA / IR parent: invalid id → 400, out of scope → 404
+    // (temp files removed on rejection)
+    const rejectRepairParent = async (type, parentId) => {
+      const label = repairEntityLabel(type);
+      if (!mongoose.isValidObjectId(parentId)) {
+        return rejectUpload(`Invalid ${label.toLowerCase()} id`, 400);
+      }
+      if (!(await canAccessRepairEntity(req, type, parentId))) {
+        return rejectUpload(`${label} not found`, 404);
+      }
+      return null;
+    };
+
+    // Validate workorder if provided (must be in the caller's team scope)
     if (workOrder) {
+      const rejected = await rejectRepairParent("workOrder", workOrder);
+      if (rejected) return rejected;
       const workOrderExists = await WorkOrder.findById(workOrder);
       if (!workOrderExists) {
         req.files.forEach((file) => fs.unlinkSync(file.path));
@@ -78,6 +151,17 @@ exports.uploadDocuments = async (req, res) => {
         } catch {}
       });
       return sendError(res, sourceError.message, sourceError.status);
+    }
+
+    // WO / SA / IR source must be in the caller's team scope
+    if (REPAIR_SOURCE_TYPES.includes(sourceType)) {
+      const rejected = await rejectRepairParent(sourceType, sourceId);
+      if (rejected) return rejected;
+    }
+    // Contact source must be in the caller's team scope (temp files removed)
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return rejectUpload(...rejected);
     }
 
     const companyId = await resolveCompanyId({
@@ -114,21 +198,21 @@ exports.uploadDocuments = async (req, res) => {
 
       // Validate category if provided
       if (!metadata.category) {
-        req.files.forEach((file) => {
-          fs.unlinkSync(file.path);
-        });
+        removeTempFiles(req.files);
         return sendError(res, "Category is required", 400);
       }
 
       const categoryExists = await NoteCategory.findById(metadata.category);
       if (!categoryExists) {
-        req.files.forEach((file) => {
-          fs.unlinkSync(file.path);
-        });
+        removeTempFiles(req.files);
         return sendError(res, "Category not found", 404);
       }
 
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       const document = await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -148,6 +232,8 @@ exports.uploadDocuments = async (req, res) => {
         uploadedBy: req.user._id,
       });
 
+      unsavedUrl = null;
+
       await document.populate([
         { path: "category", select: "name" },
         { path: "uploadedBy", select: "preferredName email" },
@@ -157,6 +243,7 @@ exports.uploadDocuments = async (req, res) => {
 
       uploadedDocuments.push(document);
     }
+    if (building || portfolio) AuditService.logMany(uploadedDocuments.map((d) => ({ entityType: "document", entityId: d._id, action: "uploaded", actionDetails: `Document "${d.fileName}" uploaded`, buildingId: building || null, portfolioId: portfolio || null, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }))).catch(() => {});
 
     return sendSuccess(
       res,
@@ -167,21 +254,15 @@ exports.uploadDocuments = async (req, res) => {
   } catch (err) {
     console.error("Error uploading documents:", err);
     // Clean up uploaded files on error
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {
-          console.error("Error deleting file:", unlinkErr);
-        }
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
     return sendError(res, err.message || "Failed to upload documents", 500);
   }
 };
 
 // Upload documents by Vendor for a specific Work Order
 exports.vendorUploadDocuments = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const { workOrderId } = req.params;
     const vendorId = req.user._id;
@@ -280,7 +361,11 @@ exports.vendorUploadDocuments = async (req, res) => {
       const metadata = documentsMetadata[i] || {};
 
       // Upload file to storage (S3/local)
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       // Create document with auto category: Vendor
       const document = await Document.create({
@@ -298,6 +383,8 @@ exports.vendorUploadDocuments = async (req, res) => {
         portfolio: null,
         uploadedBy: vendorId,
       });
+
+      unsavedUrl = null;
 
       await document.populate([
         { path: "category", select: "name" },
@@ -321,13 +408,8 @@ exports.vendorUploadDocuments = async (req, res) => {
   } catch (err) {
     console.error("Error uploading vendor documents:", err);
 
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {}
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
 
     return sendError(
       res,
@@ -339,6 +421,7 @@ exports.vendorUploadDocuments = async (req, res) => {
 
 // Generic: Upload documents by Vendor for any registered entity type
 exports.vendorUploadDocumentsForEntity = async (req, res) => {
+  let unsavedUrl = null;
   try {
     const { entityType, entityId } = req.params;
     const vendorId = req.user._id;
@@ -436,7 +519,11 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
       const file = req.files[i];
       const metadata = documentsMetadata[i] || {};
 
-      const fileUrl = await uploadFile(file, "uploads/documents");
+      const fileUrl = await uploadFile(file, "uploads/documents", {
+        uploadedBy: req.user._id,
+        actorId: req.impersonatedBy || req.user._id,
+      });
+      unsavedUrl = fileUrl;
 
       const document = await Document.create({
         fileName: metadata.fileName || file.originalname,
@@ -455,6 +542,8 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
         portfolio: null,
         uploadedBy: vendorId,
       });
+
+      unsavedUrl = null;
 
       await document.populate([
         { path: "category", select: "name" },
@@ -476,13 +565,8 @@ exports.vendorUploadDocumentsForEntity = async (req, res) => {
   } catch (err) {
     console.error("Error uploading vendor documents:", err);
 
-    if (req.files) {
-      req.files.forEach((file) => {
-        try {
-          fs.unlinkSync(file.path);
-        } catch (unlinkErr) {}
-      });
-    }
+    removeTempFiles(req.files);
+    if (unsavedUrl) await deleteFile(unsavedUrl); // stored, but has no document
 
     return sendError(
       res,
@@ -546,6 +630,10 @@ exports.getDocuments = async (req, res) => {
       ];
     }
 
+    // Team scope: documents uploaded by the caller's team (Admin unscoped)
+    const teamIds = await getTeamIds(req.user);
+    if (teamIds !== null) filter.uploadedBy = { $in: teamIds };
+
     // Fetch documents with pagination
     const [documents, total] = await Promise.all([
       Document.find(filter)
@@ -587,6 +675,7 @@ exports.getDocumentsByBuilding = async (req, res) => {
     if (!buildingId) {
       return sendError(res, "Building ID is required", 400);
     }
+    if (!(await ensureBuildingInScope(req, res, buildingId))) return;
 
     let filter = { building: buildingId };
 
@@ -654,6 +743,8 @@ exports.getDocumentsByPortfolio = async (req, res) => {
       return sendError(res, "Portfolio ID is required", 400);
     }
 
+    if (!(await ensurePortfolioInScope(req, res, portfolioId))) return;
+
     let filter = { portfolio: portfolioId };
 
     // File type filter
@@ -713,6 +804,10 @@ exports.getDocumentsByWorkOrder = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const { category, startDate, endDate } = req.query;
+
+    // Parent work order: internal team scope / vendor rule
+    if (!(await ensureRepairEntityAccess(req, res, "workOrder", workOrderId)))
+      return;
 
     let filter = { workOrder: workOrderId };
 
@@ -779,6 +874,22 @@ exports.getDocumentsByEntity = async (req, res) => {
     // This route allows Vendors; company documents are internal only
     if (sourceType === "company" && req.user.role === "Vendor") {
       return sendError(res, "You are not allowed to view these documents", 403);
+    }
+    // Vendors: only their entity types (work order / service agreement)
+    if (req.user.role === "Vendor" && !getVendorEntityConfig(sourceType)) {
+      return sendError(res, `${entityLabel(sourceType)} not found`, 404);
+    }
+    // WO / SA / IR parent: internal team scope / vendor rule
+    if (
+      REPAIR_SOURCE_TYPES.includes(sourceType) &&
+      !(await ensureRepairEntityAccess(req, res, sourceType, sourceId))
+    ) {
+      return;
+    }
+    // Contact: team scope (same rule as the Contacts list)
+    if (sourceType === "contact") {
+      const rejected = await contactRejection(req, sourceId);
+      if (rejected) return sendError(res, ...rejected);
     }
 
     const page = parseInt(req.query.page) || 1;
@@ -853,6 +964,14 @@ exports.getDocumentById = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
     return sendSuccess(res, "Document fetched successfully", { document });
   } catch (err) {
     console.error("Error fetching document:", err);
@@ -870,6 +989,16 @@ exports.updateDocument = async (req, res) => {
     if (!document) {
       return sendError(res, "Document not found", 404);
     }
+
+    // Team scope: the document's current parent (WO / SA / IR, else
+    // building / portfolio) must be in scope, and so must any new
+    // building / portfolio being set
+    if (!(await canAccessLinkedRecord(req, document))) {
+      return sendError(res, "Document not found", 404);
+    }
+    if (building && !(await ensureBuildingInScope(req, res, building))) return;
+    if (portfolio && !(await ensurePortfolioInScope(req, res, portfolio)))
+      return;
 
     // Update category
     if (category !== undefined) {
@@ -911,6 +1040,7 @@ exports.updateDocument = async (req, res) => {
     if (description !== undefined) document.description = description.trim();
 
     await document.save();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "updated", actionDetails: `Document "${document.fileName}" updated`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     // Populate updated document
     await document.populate([
@@ -954,8 +1084,17 @@ exports.deleteDocument = async (req, res) => {
       }
     }
 
+    // Internal users: the document's parent must be in scope (vendor unchanged)
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
     await deleteFile(document.fileUrl);
     await document.deleteOne();
+    if (document.building || document.portfolio) AuditService.logActivity({ entityType: "document", entityId: document._id, action: "deleted", actionDetails: `Document "${document.fileName}" deleted`, buildingId: document.building, portfolioId: document.portfolio, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
     return sendSuccess(res, "Document deleted successfully");
   } catch (err) {
@@ -997,7 +1136,29 @@ exports.getDocumentViewUrl = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
-    const url = await getFileViewUrl(document.fileUrl);
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
+    // Virus scan (after the access check)
+    const gate = await scanGate(document.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
+
+    // Short-lived signed link (local: /api/files/raw, S3: presigned with
+    // type + disposition). A legacy full S3 URL keeps the old signer.
+    const key = toFileKey(document.fileUrl);
+    const url = key
+      ? (
+          await signFileUrl(key, {
+            name: document.fileName,
+            mimeType: document.mimeType,
+          })
+        ).url
+      : await getFileViewUrl(document.fileUrl);
 
     return sendSuccess(res, "Document view URL generated", {
       url,
@@ -1040,6 +1201,18 @@ exports.downloadDocument = async (req, res) => {
       return sendError(res, "Document not found", 404);
     }
 
+    // Internal users: the document's parent must be in scope
+    if (
+      isInternalUser(req.user) &&
+      !(await canAccessLinkedRecord(req, document))
+    ) {
+      return sendError(res, "Document not found", 404);
+    }
+
+    // Virus scan (after the access check)
+    const gate = await scanGate(document.fileUrl);
+    if (!gate.ok) return sendScanBlock(res, gate);
+
     if (!fileExists(document.fileUrl)) {
       return sendError(res, "File not found on server", 404);
     }
@@ -1052,6 +1225,7 @@ exports.downloadDocument = async (req, res) => {
       "Content-Disposition",
       `attachment; filename="${encodeURIComponent(document.fileName)}"`,
     );
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Transfer-Encoding", "binary");
     res.setHeader("Accept-Ranges", "bytes");
 
@@ -1213,11 +1387,13 @@ exports.getOwnerDocuments = async (req, res) => {
       });
     }
 
+    // The building decides when there is one, otherwise the portfolio
+    // (same rule as ownerCanAccessDocument)
     const scope = {
       publishedToOwner: true,
       $or: [
-        { portfolio: { $in: portfolioIds } },
         { building: { $in: buildingIds } },
+        { building: null, portfolio: { $in: portfolioIds } },
       ],
     };
     const filter = { ...scope };
@@ -1230,7 +1406,10 @@ exports.getOwnerDocuments = async (req, res) => {
         .filter((b) => String(b.ownerPortfolioId) === pid)
         .map((b) => b._id);
       filter.$or = inScope
-        ? [{ portfolio: pid }, { building: { $in: pBuildingIds } }]
+        ? [
+            { building: { $in: pBuildingIds } },
+            { building: null, portfolio: pid },
+          ]
         : [{ _id: null }]; // not theirs → nothing
     }
 
@@ -1306,9 +1485,15 @@ exports.getOwnerDocuments = async (req, res) => {
     return sendSuccess(res, "Documents fetched successfully", {
       documents: documents.map((d) => ({
         ...d,
+        // A tag outside the owner's scope (deactivated portfolio) is never named
+        portfolio: portfolioIds.some(
+          (id) => String(id) === String(d.portfolio?._id),
+        )
+          ? d.portfolio
+          : null,
         portfolioId:
-          d.portfolio?._id ||
           buildingPortfolio.get(String(d.building?._id)) ||
+          d.portfolio?._id ||
           null,
       })),
       total,
@@ -1437,7 +1622,12 @@ exports.ownerUploadDocuments = async (req, res) => {
 
     // Store every file first; if anything fails, the catch removes them all
     for (const file of files) {
-      storedUrls.push(await uploadFile(file, "uploads/documents"));
+      storedUrls.push(
+        await uploadFile(file, "uploads/documents", {
+          uploadedBy: req.user._id,
+          actorId: req.impersonatedBy || req.user._id,
+        }),
+      );
     }
 
     const now = new Date();

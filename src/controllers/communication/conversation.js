@@ -1,8 +1,12 @@
 const Conversation = require("../../models/Communication/Conversation");
 const Message = require("../../models/Communication/Message");
 const User = require("../../models/User");
-const WorkOrder = require("../../models/WorkOrder");
 const { canChat } = require("../../utils/chatPermissions");
+const {
+  conversationScopeFilter,
+  conversationTargetError,
+  isConversationInScope,
+} = require("../../utils/conversationAccess");
 
 /**
  * CREATE or GET conversation
@@ -101,6 +105,19 @@ exports.createConversation = async (req, res) => {
     // CASE 1: Vendor starting chat
     // ========================================
     if (sender.role === "Vendor") {
+      // The work order / service agreement must be theirs (same rule as GET by id)
+      const targetError =
+        !receiverId && serviceAgreementId
+          ? await conversationTargetError(
+              sender,
+              "serviceAgreement",
+              serviceAgreementId,
+            )
+          : await conversationTargetError(sender, "workOrder", workOrderId);
+      if (targetError) {
+        return res.status(targetError[1]).json({ message: targetError[0] });
+      }
+
       // If chatting with Tenant, must have workOrderId
       if (receiverId) {
         const receiver = await User.findById(receiverId).select("_id role");
@@ -268,15 +285,14 @@ exports.createConversation = async (req, res) => {
       return res.status(404).json({ message: "Receiver not found" });
     }
 
-    // Validate work order if provided
-    let workOrder = null;
-    if (workOrderId) {
-      workOrder = await WorkOrder.findById(workOrderId).select("_id");
-      if (!workOrder) {
-        return res.status(404).json({
-          message: "Work Order not found",
-        });
-      }
+    // Work order must exist and be in the sender's scope
+    const targetError = await conversationTargetError(
+      sender,
+      "workOrder",
+      workOrderId,
+    );
+    if (targetError) {
+      return res.status(targetError[1]).json({ message: targetError[0] });
     }
 
     // Permission check
@@ -324,6 +340,7 @@ exports.getConversations = async (req, res) => {
     const filter = {
       participants: userId,
       lastMessage: { $ne: null },
+      ...(await conversationScopeFilter(req.user)),
     };
 
     const [conversations, total] = await Promise.all([
@@ -382,7 +399,10 @@ exports.getConversationByWorkOrder = async (req, res) => {
       .populate("participants", "preferredName role profileImage")
       .populate("lastMessage");
 
-    if (!conversation) {
+    if (
+      !conversation ||
+      !(await isConversationInScope(req.user, conversation))
+    ) {
       return res.json({ success: true, conversation: null });
     }
 
@@ -407,7 +427,10 @@ exports.getConversationByServiceAgreement = async (req, res) => {
       .populate("participants", "preferredName role profileImage")
       .populate("lastMessage");
 
-    if (!conversation) {
+    if (
+      !conversation ||
+      !(await isConversationInScope(req.user, conversation))
+    ) {
       return res.json({ success: true, conversation: null });
     }
 
@@ -434,6 +457,10 @@ exports.getMessages = async (req, res) => {
     //  Ensure user is participant
     if (!conversation.participants.includes(userId)) {
       return res.status(403).json({ message: "Unauthorized" });
+    }
+
+    if (!(await isConversationInScope(req.user, conversation))) {
+      return res.status(404).json({ message: "Conversation not found" });
     }
 
     const query = { conversation: conversationId };

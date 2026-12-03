@@ -230,8 +230,9 @@ const buildVendorWorkOrderMatch = async (vendorId, query) => {
     $or: [
       { vendor: vendorId },
       {
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
     ],
   };
@@ -253,16 +254,23 @@ const buildVendorWorkOrderMatch = async (vendorId, query) => {
       const completedStatus = await WODynamicStatus.findOne({
         name: "Completed",
       });
-      match.$or = [
-        { status: "closed" },
-        completedStatus ? { dynamicStatus: completedStatus._id } : null,
-      ].filter(Boolean);
+      // Keep the vendor's own $or (vendor = self / invited) and AND the
+      // closed-or-completed condition with it — never replace it
+      match.$and = [
+        {
+          $or: [
+            { status: "closed" },
+            completedStatus ? { dynamicStatus: completedStatus._id } : null,
+          ].filter(Boolean),
+        },
+      ];
     } else if (tab === "Declined") {
       match.$or = [
         { vendor: vendorId, vendorResponse: "declined" },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "declined",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "declined" },
+          },
         },
       ];
     }
@@ -361,8 +369,9 @@ const buildVendorServiceAgreementMatch = async (vendorId, query) => {
     $or: [
       { vendor: vendorId },
       {
-        "vendorResponses.user": vendorId,
-        "vendorResponses.response": "pending",
+        vendorResponses: {
+          $elemMatch: { user: vendorId, response: "pending" },
+        },
       },
     ],
   };
@@ -382,8 +391,9 @@ const buildVendorServiceAgreementMatch = async (vendorId, query) => {
       match.$or = [
         { vendor: vendorId, vendorResponse: "declined" },
         {
-          "vendorResponses.user": vendorId,
-          "vendorResponses.response": "declined",
+          vendorResponses: {
+            $elemMatch: { user: vendorId, response: "declined" },
+          },
         },
       ];
     }

@@ -11,8 +11,20 @@ const messageSchema = new mongoose.Schema(
       default: "text",
     },
     readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    // Owner chats: id made by the client, so a retried send is saved once
+    clientId: String,
   },
   { timestamps: true }
+);
+
+// Thread paging
+messageSchema.index({ conversation: 1, createdAt: -1, _id: -1 });
+messageSchema.index(
+  { conversation: 1, sender: 1, clientId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientId: { $type: "string" } },
+  },
 );
 
 module.exports = mongoose.model("Message", messageSchema);

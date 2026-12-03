@@ -1,6 +1,16 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const { sendError } = require("../utils/response");
+const {
+  ACCOUNT_DEACTIVATED,
+  ACCOUNT_DEACTIVATED_MSG,
+  SESSION_REVOKED_CODE,
+  SESSION_REVOKED_MSG,
+  getStaleTokenError,
+  isAccountDeactivated,
+  isTokenIssuedBeforePasswordReset,
+  isTokenIssuedBeforeRevocation,
+} = require("../utils/forceReset/sessionCheck");
 
 const protect = async (req, res, next) => {
   let token;
@@ -20,6 +30,30 @@ const protect = async (req, res, next) => {
         return res.status(401).json({
           code: "USER_NOT_FOUND",
           message: "Not authorized, user not found",
+        });
+      }
+
+      // ── Deactivated account: no token works (all platforms, Login As too).
+
+      if (isAccountDeactivated(user)) {
+        return res.status(401).json({
+          code: ACCOUNT_DEACTIVATED,
+          message: ACCOUNT_DEACTIVATED_MSG,
+        });
+      }
+
+      // ── Admin force reset: every token issued before it is dead (all
+      // platforms). Same check in the socket handshake (socket.js).
+      if (isTokenIssuedBeforePasswordReset(decoded, user)) {
+        const { code, message } = getStaleTokenError(user);
+        return res.status(401).json({ code, message });
+      }
+
+      // ── Sessions ended (utils/endUserSessions): every token issued before it
+      if (isTokenIssuedBeforeRevocation(decoded, user)) {
+        return res.status(401).json({
+          code: SESSION_REVOKED_CODE,
+          message: SESSION_REVOKED_MSG,
         });
       }
 
@@ -105,7 +139,7 @@ const authorize = (...roles) => {
         res,
         `User role ${req.user.role} is not authorized`,
         403,
-        "ROLE_NOT_AUTHORIZED",
+        { code: "ROLE_NOT_AUTHORIZED" },
       );
     }
 

@@ -7,12 +7,20 @@ const {
   createUnusablePassword,
 } = require("../../utils/inviteToken");
 const { sendTeamAdminInviteEmail } = require("../../services/emailService");
-const { TEAM_ROLES, BROKERAGE_STAFF_ROLES } = require("../../constants/roles");
+const {
+  ALL_ROLES,
+  INTERNAL_ROLES,
+  TEAM_ROLES,
+  BROKERAGE_STAFF_ROLES,
+} = require("../../constants/roles");
 const { generateTeamUniqueId } = require("../../utils/generateTeamUniqueId");
 const { validateBankDetails } = require("../../utils/bankDetails");
 const bcrypt = require("bcryptjs");
 const AuditService = require("../../services/auditService");
 const UserStatusLog = require("../../models/UserStatusLog");
+const endUserSessions = require("../../utils/endUserSessions");
+const { withInvitePending } = require("../../utils/userInvite");
+const { INACTIVE_EMAIL_MESSAGE } = require("../../utils/createUserAccount");
 
 // ── Rules ──────────────────────────────────────────────────────────────────
 // Franchise = Brokerage, Expansion = Team/Office (client, Oct 26 call).
@@ -232,14 +240,21 @@ exports.createTeam = async (req, res) => {
 
   const { errors, data, admin } = validateCreatePayload(scope.body);
 
-  // Banking is optional, but all-or-nothing once any bank field is filled
-  const banking = await validateBankDetails(scope.body.banking, {
-    optional: true,
-  });
+  // Banking is optional, but all-or-nothing once any bank field is filled.
+  // Independent lookups run together; responses keep the same order below.
+  const [banking, emailTaken] = await Promise.all([
+    validateBankDetails(scope.body.banking, { optional: true }),
+    User.findOne({ email: admin.email }).select("isActive").lean(),
+  ]);
   errors.push(...banking.errors);
   if (errors.length) return sendError(res, errors.join(", "), 400);
 
-  if (await User.exists({ email: admin.email })) {
+  if (emailTaken && emailTaken.isActive === false) {
+    return sendError(res, INACTIVE_EMAIL_MESSAGE, 409, {
+      code: "EMAIL_INACTIVE_USER",
+    });
+  }
+  if (emailTaken) {
     return sendError(res, "A user with this email already exists", 409);
   }
 
@@ -435,9 +450,12 @@ function loadBrokerageStaff(brokerage) {
     });
   }
   return User.find({ role: { $in: BROKERAGE_STAFF_ROLES }, $or: scopes })
-    .select("preferredName email role isActive createdAt")
+    .select(
+      "preferredName email role isActive createdAt inviteAcceptedAt +inviteTokenHash",
+    )
     .sort({ preferredName: 1 })
-    .lean();
+    .lean()
+    .then((rows) => rows.map((row) => withInvitePending(row)));
 }
 
 async function loadBrokerageStructure(brokerageId) {
@@ -446,7 +464,7 @@ async function loadBrokerageStructure(brokerageId) {
     teamType: "franchise",
   })
     .select("businessLegalName companyCity status admin")
-    .populate("admin", "preferredName email isActive role")
+    .populate("admin", "preferredName email isActive role isLPM")
     .lean();
   if (!brokerage) return null;
 
@@ -456,7 +474,10 @@ async function loadBrokerageStructure(brokerageId) {
       parentBrokerage: brokerage._id,
     })
       .select("businessLegalName companyCity status admin createdAt")
-      .populate("admin", "preferredName email isActive role")
+      .populate(
+        "admin",
+        "preferredName email isActive role isLPM inviteAcceptedAt +inviteTokenHash",
+      )
       .sort({ businessLegalName: 1 })
       .lean(),
     loadBrokerageStaff(brokerage),
@@ -497,6 +518,8 @@ async function loadBrokerageStructure(brokerageId) {
     staff,
     expansions: expansions.map((t) => ({
       ...t,
+      // invitePending added; the invite fields themselves are not sent
+      admin: t.admin ? withInvitePending(t.admin) : t.admin,
       members: membersByTeam.get(String(t._id)) || [],
     })),
   };
@@ -780,6 +803,13 @@ exports.updateTeam = async (req, res) => {
 // BrokerageAdmin → only teams under their own brokerage
 const NO_TEAM = [{ team: null }, { team: { $exists: false } }];
 
+// Never switched off with a team / brokerage: Master Admins and external
+// accounts (Owner, Vendor, Tenant)
+const CASCADE_EXCLUDED_ROLES = [
+  "Admin",
+  ...ALL_ROLES.filter((role) => !INTERNAL_ROLES.includes(role)),
+];
+
 // Same check as deactivating a user: the performer re-enters their password
 async function verifyPerformerPassword(userId, password) {
   if (typeof password !== "string" || !password) return false;
@@ -790,11 +820,14 @@ async function verifyPerformerPassword(userId, password) {
 
 // Every user who belongs to these teams: the team admins, users linked by `team`,
 // and older accounts created by those admins without a `team` (same rules as
-// loadBrokerageStructure). Never Master Admins, never the performer.
+// loadBrokerageStructure). Never CASCADE_EXCLUDED_ROLES, never the performer.
 async function findCascadeUsers(teams, performerId, session) {
   const teamIds = teams.map((t) => t._id);
   const adminIds = teams.map((t) => t.admin).filter(Boolean);
-  const base = { role: { $ne: "Admin" }, _id: { $ne: performerId } };
+  const base = {
+    role: { $nin: CASCADE_EXCLUDED_ROLES },
+    _id: { $ne: performerId },
+  };
 
   const direct = await User.find({
     ...base,
@@ -875,8 +908,6 @@ async function deactivateCascade(root, performerId, reason, now, session) {
       { _id: { $in: userIds } },
       {
         $set: { isActive: false, deactivatedVia: root._id },
-        // Also apply here whatever utils/toggleUserStatus.js does to end sessions,
-        // e.g. $inc: { tokenVersion: 1 } or clearing refresh tokens.
       },
       { session },
     );
@@ -987,15 +1018,22 @@ exports.setTeamStatus = async (req, res) => {
       await session.endSession();
     }
 
+    // After commit: tokens, push, live sockets (never throws)
+    if (!isActive) await endUserSessions(summary.userIds);
+
     // Logs after commit — never fail the request because of logging.
-    // Field names below must match your UserStatusLog schema.
     if (summary.userIds.length) {
       UserStatusLog.insertMany(
         summary.userIds.map((id) => ({
           targetUser: id,
           performedBy: req.user._id,
+          performedByRole: req.user.role,
           action: isActive ? "activated" : "deactivated",
-          reason: `${label} "${team.businessLegalName}" ${isActive ? "activated" : "deactivated"}${note ? `: ${note}` : ""}`,
+          previousStatus: !isActive,
+          newStatus: isActive,
+          reason: `Team/brokerage ${isActive ? "activated" : "deactivated"}`,
+          ipAddress: req.ip,
+          userAgent: req.get("User-Agent"),
         })),
       ).catch((e) => console.error("Cascade status log failed:", e));
     }

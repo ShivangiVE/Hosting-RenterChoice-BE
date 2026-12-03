@@ -11,10 +11,12 @@ const {
 } = require("../../controllers/externlusers/externlusers");
 const { protect, authorize } = require("../../middleware/authMiddleware");
 const { EXTERNAL_PROFILE_ROLES } = require("../../services/profileService");
+// Same internal roles as /api/companies (Admin, OfficeAdmin, ...TEAM_ROLES)
+const { WORK_ORDER_ROLES } = require("../../constants/roles");
 const router = express.Router();
 
 // Get Vendor List
-router.get("/vendors", protect, getVendors);
+router.get("/vendors", protect, authorize(...WORK_ORDER_ROLES), getVendors);
 
 // Get Owner List
 router.get("/owners", protect, getOwners);

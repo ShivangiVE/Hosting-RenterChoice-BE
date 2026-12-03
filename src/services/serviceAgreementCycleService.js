@@ -1,4 +1,5 @@
 const ServiceAgreement = require("../models/ServiceAgreement");
+const Building = require("../models/Building");
 const { computeNextCycleDates } = require("../utils/dateMath");
 
 const {
@@ -6,6 +7,7 @@ const {
   cycleNumberToLetters,
 } = require("../utils/serviceAgreementNumbering");
 const { notifyInternalUsers } = require("./internalNotificationService");
+const AuditService = require("./auditService");
 
 
 /**
@@ -48,6 +50,20 @@ async function createNextCycle(previousSA) {
 
   const now = new Date();
 
+  // Carry the unit forward only while it is still an active unit of the
+  // same building; otherwise the new cycle falls back to building level.
+  let unit = null;
+  let droppedUnit = null;
+  if (previousSA.unit) {
+    const stillValid = await Building.exists({
+      _id: previousSA.unit,
+      parentBuilding: previousSA.building,
+      status: { $ne: "deactivated" },
+    });
+    if (stillValid) unit = previousSA.unit;
+    else droppedUnit = previousSA.unit;
+  }
+
   const nextCycle = await ServiceAgreement.create({
     serviceAgreementNumber,
     baseAgreementNumber: previousSA.baseAgreementNumber,
@@ -58,6 +74,7 @@ async function createNextCycle(previousSA) {
 
     category: previousSA.category,
     building: previousSA.building,
+    unit,
     description: previousSA.description,
     startDate,
     endDate,
@@ -89,6 +106,10 @@ async function createNextCycle(previousSA) {
   previousSA.nextCycleCreated = true;
   previousSA.nextCycleId = nextCycle._id;
   await previousSA.save();
+  AuditService.logActivity({ entityType: "service_agreement", entityId: nextCycle._id, action: "created", actionDetails: `Service agreement ${serviceAgreementNumber} auto-created for the next ${previousSA.recurringSchedule} cycle (starts ${startDate.toISOString().slice(0, 10)})`, buildingId: previousSA.building }).catch(() => {});
+  if (droppedUnit) {
+    AuditService.logActivity({ entityType: "service_agreement", entityId: nextCycle._id, action: "updated", actionDetails: `Service agreement ${serviceAgreementNumber}: previous cycle's unit is missing, deactivated or no longer under this building — new cycle created at building level`, changes: [{ field: "unit", oldValue: String(droppedUnit), newValue: null }], buildingId: previousSA.building }).catch(() => {});
+  }
 
   // Initial alert — 1 month before the new cycle's start date, per the
   // client. Team-wide, since no vendor is assigned yet to notify instead.

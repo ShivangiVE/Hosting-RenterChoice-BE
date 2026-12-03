@@ -1,29 +1,36 @@
+// Only the vendor who still has the work order is reminded
+const isStillVendor = (wo, userId) =>
+  !!wo.vendor && String(wo.vendor) === String(userId);
+
 /**
- * Each key maps to an async function(entityId) → boolean.
+ * Each key maps to an async function(entityId, userId) → boolean.
+ * userId = who would be reminded.
  * Return true  = still pending, fire the reminder.
  * Return false = resolved, auto-stop the reminder.
  *
  * Lazy-require the models to avoid circular deps at startup.
  */
 const resolvers = {
-  async INVOICE_UPLOAD_PENDING(entityId) {
-    const WorkOrder = require("../../models/WorkOrder");
+  async INVOICE_UPLOAD_PENDING(entityId, userId) {
+    const WorkOrder = require("../models/WorkOrder");
     const wo = await WorkOrder.findById(entityId)
-      .select("invoicePending invoiceUploaded")
+      .select("invoicePending invoiceUploaded vendor")
       .lean();
-    if (!wo) return false;
+    if (!wo || !isStillVendor(wo, userId)) return false;
     return wo.invoicePending === true && wo.invoiceUploaded !== true;
   },
 
-  async KEY_RETURN_PENDING(entityId) {
-    const WorkOrder = require("../../models/WorkOrder");
-    const wo = await WorkOrder.findById(entityId).select("keyReturn").lean();
-    if (!wo) return false;
+  async KEY_RETURN_PENDING(entityId, userId) {
+    const WorkOrder = require("../models/WorkOrder");
+    const wo = await WorkOrder.findById(entityId)
+      .select("keyReturn vendor")
+      .lean();
+    if (!wo || !isStillVendor(wo, userId)) return false;
     return wo.keyReturn?.status === "pending";
   },
 
   async INSPECTION_REPORT_PENDING(entityId) {
-    const InspectionRequest = require("../../models/InspectionRequest");
+    const InspectionRequest = require("../models/InspectionRequest");
     const insp = await InspectionRequest.findById(entityId)
       .select("reportUploaded status")
       .lean();
@@ -32,7 +39,7 @@ const resolvers = {
   },
 
   async LEASE_EXPIRY_NOTICE(entityId) {
-    const Lease = require("../../models/Lease");
+    const Lease = require("../models/Lease");
     const lease = await Lease.findById(entityId)
       .select("status expiryAcknowledged")
       .lean();
@@ -41,14 +48,14 @@ const resolvers = {
   },
 
   async TASK_OVERDUE(entityId) {
-    const Task = require("../../models/Task");
+    const Task = require("../models/tasks/Task");
     const task = await Task.findById(entityId).select("status").lean();
     if (!task) return false;
     return !["completed", "cancelled"].includes(task.status);
   },
 
   async WORK_ORDER_ACCEPT_DECLINE_REMINDER(entityId) {
-    const WorkOrder = require("../../models/WorkOrder");
+    const WorkOrder = require("../models/WorkOrder");
     const wo = await WorkOrder.findById(entityId)
       .select("assignmentType vendorResponse")
       .lean();
@@ -67,12 +74,13 @@ const resolvers = {
     return true;
   },
 
-  async WORK_ORDER_TENANT_CONTACT_REMINDER(entityId) {
-    const WorkOrder = require("../../models/WorkOrder");
+  async WORK_ORDER_TENANT_CONTACT_REMINDER(entityId, userId) {
+    const WorkOrder = require("../models/WorkOrder");
     const wo = await WorkOrder.findById(entityId)
-      .select("tenantContactConfirmedAt")
+      .select("tenantContactConfirmedAt vendor status completeDate")
       .lean();
-    if (!wo) return false;
+    if (!wo || !isStillVendor(wo, userId)) return false;
+    if (wo.status === "closed" || wo.completeDate) return false;
     return !wo.tenantContactConfirmedAt;
   },
 };
@@ -80,15 +88,16 @@ const resolvers = {
 /**
  * @param {string}   reminderType
  * @param {ObjectId} entityId
+ * @param {ObjectId} userId
  * @returns {Promise<boolean>}
  */
-async function isStillPending(reminderType, entityId) {
+async function isStillPending(reminderType, entityId, userId) {
   const resolver = resolvers[reminderType];
   if (!resolver) {
     console.warn(`[ResolverRegistry] No resolver for type: ${reminderType}`);
     return false; // Unknown type → don't keep firing
   }
-  return resolver(entityId);
+  return resolver(entityId, userId);
 }
 
 module.exports = { isStillPending };

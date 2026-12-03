@@ -16,6 +16,26 @@ const WorkOrder = require("../../models/WorkOrder");
 const ServiceAgreement = require("../../models/ServiceAgreement");
 const AuditService = require("../../services/auditService");
 const { validateEpayPayload } = require("../../utils/epayPayload");
+const endUserSessions = require("../../utils/endUserSessions");
+const {
+  reactivateCompanyWithVendors,
+} = require("../../utils/companyVendorCascade");
+const {
+  getContactCardScope,
+  findCompanyInScope,
+  getCompanyScopeFilter,
+} = require("../../utils/contactCardScope");
+
+// Team scope guard: true when the company is visible to the caller,
+// otherwise sends 404 (never reveals out-of-scope companies exist)
+const ensureCompanyInScope = async (req, res, id) => {
+  const company = await findCompanyInScope(req, id);
+  if (!company) {
+    sendError(res, "Company not found", 404);
+    return false;
+  }
+  return true;
+};
 
 // Create Company
 exports.createCompany = async (req, res) => {
@@ -74,7 +94,11 @@ exports.createCompany = async (req, res) => {
     return sendSuccess(res, "Company created successfully", { company }, 201);
   } catch (err) {
     if (err.code === 11000) {
-      return sendError(res, "Company already exists", 400);
+      return sendError(
+        res,
+        "A company with this name already exists. Please contact your administrator.",
+        400,
+      );
     }
     return sendError(res, err.message, 500);
   }
@@ -85,8 +109,12 @@ exports.listCompanies = async (req, res) => {
   try {
     const { search = "", vendorType = "", page = 1, limit = 50 } = req.query;
 
+    // Team scope — null means Admin (no restriction)
+    const scope = await getContactCardScope(req.user);
+
     const query = {
       isActive: true,
+      ...(scope?.companyFilter || {}),
     };
 
     if (search) {
@@ -116,8 +144,12 @@ exports.listCompanies = async (req, res) => {
 // For Filters and Dropdowns
 exports.getCompaniesList = async (req, res) => {
   try {
+    // Team scope — null means Admin (no restriction)
+    const scopeFilter = await getCompanyScopeFilter(req.user);
+
     const companies = await Company.find({
       isActive: true,
+      ...(scopeFilter || {}),
     })
       .select("companyName")
       .sort({ companyName: 1 })
@@ -136,6 +168,8 @@ exports.getCompanyDetails = async (req, res) => {
   try {
     const { id } = req.params;
     const { includeVendors } = req.query;
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     //  fetch company
     const company = await Company.findById(id)
@@ -174,7 +208,10 @@ exports.searchCompanies = async (req, res) => {
   try {
     const { q = "", limit = 20 } = req.query;
 
-    const query = { isActive: true };
+    // Team scope — null means Admin (no restriction)
+    const scopeFilter = await getCompanyScopeFilter(req.user);
+
+    const query = { isActive: true, ...(scopeFilter || {}) };
 
     if (q.trim()) {
       // Uses the companyNameNormalized index for fast prefix/substring search
@@ -202,7 +239,12 @@ exports.getCompanyWorkOrders = async (req, res) => {
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
 
-    const vendorIds = await resolveCompanyVendorIds(id);
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
+    // Jobs stay with the company even if that vendor is inactive
+    const vendorIds = await resolveCompanyVendorIds(id, {
+      includeInactive: true,
+    });
     if (vendorIds.length === 0) {
       return sendSuccess(res, "Work orders fetched", {
         workOrders: [],
@@ -247,7 +289,12 @@ exports.getCompanyServiceAgreements = async (req, res) => {
     const limit = parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
 
-    const vendorIds = await resolveCompanyVendorIds(id);
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
+    // Jobs stay with the company even if that vendor is inactive
+    const vendorIds = await resolveCompanyVendorIds(id, {
+      includeInactive: true,
+    });
     if (vendorIds.length === 0) {
       return sendSuccess(res, "Service agreements fetched", {
         serviceAgreements: [],
@@ -292,8 +339,7 @@ exports.getCompanyOverview = async (req, res) => {
       return sendError(res, "Invalid company id", 400);
     }
 
-    const companyExists = await Company.exists({ _id: id });
-    if (!companyExists) return sendError(res, "Company not found", 404);
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     // Accepted jobs stay with the company even if that vendor was removed later
     const [vendorIds, openWorkOrderMatch, vendorCount] = await Promise.all([
@@ -369,6 +415,8 @@ exports.updateCompany = async (req, res) => {
       return sendError(res, "Invalid company id", 400);
     }
 
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
     if (!companyName?.trim()) {
       return sendError(res, "Company name is required", 400);
     }
@@ -424,6 +472,8 @@ exports.reactivateCompany = async (req, res) => {
       return sendError(res, "Invalid company id", 400);
     }
 
+    if (!(await ensureCompanyInScope(req, res, id))) return;
+
     const company = await Company.findById(id).select(
       "companyName companyAccountNumber isActive deactivatedAt paymentInfoPurgedAt",
     );
@@ -439,20 +489,16 @@ exports.reactivateCompany = async (req, res) => {
     // Banking details erased by the 72-hour retention job cannot be restored
     const paymentInfoWasPurged = Boolean(company.paymentInfoPurgedAt);
 
-    // findByIdAndUpdate → the syncDeactivatedAt hook clears deactivatedAt
-    const updated = await Company.findByIdAndUpdate(
-      id,
-      {
-        $set: {
-          isActive: true,
-          lastUpdatedBy: req.user?._id,
-          lastUpdatedAt: new Date(),
-        },
-      },
-      { new: true },
-    )
-      .populate("vendorType", "name")
-      .populate("lastUpdatedBy", "preferredName email");
+    // The vendors this company's deactivation switched off come back with it
+    const { company: updated, vendorCount } =
+      await reactivateCompanyWithVendors(req, id);
+    if (!updated) {
+      return sendError(res, "This company is already active", 400);
+    }
+    await updated.populate([
+      { path: "vendorType", select: "name" },
+      { path: "lastUpdatedBy", select: "preferredName email" },
+    ]);
 
     await AuditService.logActivity({
       module: "Company",
@@ -460,7 +506,7 @@ exports.reactivateCompany = async (req, res) => {
       entityId: company._id,
       userId: req.user?._id,
       description:
-        `Reactivated company ${company.companyName} (#${company.companyAccountNumber})` +
+        `Reactivated company ${company.companyName} (#${company.companyAccountNumber}), ${vendorCount} vendor${vendorCount === 1 ? "" : "s"} activated` +
         (paymentInfoWasPurged
           ? " — banking details had already been erased under the retention policy"
           : ""),
@@ -480,15 +526,20 @@ exports.removeVendorFromCompany = async (req, res) => {
   try {
     const { companyId, vendorId } = req.params;
 
+    if (!(await ensureCompanyInScope(req, res, companyId))) return;
+
     const vendor = await User.findOneAndUpdate(
       {
         _id: vendorId,
         company: companyId,
         role: "Vendor",
-        isActive: true,
+        // Also a vendor this company's deactivation switched off: clearing the
+        // marker keeps them off when the company is reactivated
+        $or: [{ isActive: true }, { deactivatedVia: companyId }],
       },
       {
         isActive: false,
+        deactivatedVia: null,
       },
       { new: true },
     );
@@ -496,6 +547,9 @@ exports.removeVendorFromCompany = async (req, res) => {
     if (!vendor) {
       return sendError(res, "Vendor not found in this company", 404);
     }
+
+    // All devices: tokens, push, live sockets (never throws)
+    await endUserSessions([vendor._id]);
 
     return sendSuccess(res, "Vendor removed successfully");
   } catch (err) {
@@ -511,6 +565,8 @@ exports.getCompanyPaymentInfo = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const company = await Company.findById(id).select("paymentInfo.epay");
 
@@ -551,6 +607,8 @@ exports.updateCompanyPaymentInfo = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const { errors, bank } = await validateEpayPayload(req.body);
     if (errors.length) {
@@ -635,6 +693,8 @@ exports.revealCompanyAccountNumber = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendError(res, "Invalid company id", 400);
     }
+
+    if (!(await ensureCompanyInScope(req, res, id))) return;
 
     const company = await Company.findById(id).select(
       "companyName +paymentInfo.epay.accountNumberEncrypted paymentInfo.epay.bankId",

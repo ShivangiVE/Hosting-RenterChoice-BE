@@ -1,5 +1,8 @@
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 const User = require("../../models/User");
+const AuditService = require("../../services/auditService");
+const { markPasswordChanged } = require("../../utils/markPasswordChanged");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { hashInviteToken } = require("../../services/ownerInviteService");
@@ -15,6 +18,11 @@ const {
   sendPasswordChangedEmail,
 } = require("../../services/emailService");
 const { sendError, sendSuccess } = require("../../utils/response");
+const {
+  ACCOUNT_DEACTIVATED,
+  PASSWORD_RESET_REQUIRED,
+  PASSWORD_RESET_REQUIRED_MSG,
+} = require("../../utils/forceReset/sessionCheck");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const Company = require("../../models/ContactCards/Company");
 
@@ -34,6 +42,9 @@ const findSignupPortfolio = (accountNumber) =>
   })
     .select("_id portfolioName")
     .lean();
+
+const COMPANY_INACTIVE = "COMPANY_INACTIVE";
+const INVALID_COMPANY_NUMBER_MSG = "Invalid company account number";
 
 async function linkOrCreateOwnerContact(user, session) {
   const existing = await Contact.findOne({
@@ -100,7 +111,12 @@ async function claimInvitedOwner(
   // One atomic, single-use update (two parallel submits can't both succeed)
   const passwordHash = await bcrypt.hash(password, await bcrypt.genSalt(10));
   const claimed = await User.findOneAndUpdate(
-    { _id: user._id, accountStatus: "invited", inviteTokenHash: tokenHash },
+    {
+      _id: user._id,
+      accountStatus: "invited",
+      inviteTokenHash: tokenHash,
+      isActive: { $ne: false }, // a deactivated owner can't claim the invite
+    },
     {
       $set: {
         password: passwordHash,
@@ -266,7 +282,7 @@ exports.register = async (req, res, next) => {
         isActive: true,
       }).lean();
       if (!companyDoc) {
-        return sendError(res, "Invalid company account number", 400);
+        return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
       }
     }
 
@@ -339,6 +355,19 @@ exports.register = async (req, res, next) => {
     let user;
     try {
       await session.withTransaction(async () => {
+        // The company may have been deactivated since the check above
+        if (
+          companyDoc &&
+          !(await Company.exists({
+            _id: companyDoc._id,
+            isActive: true,
+          }).session(session))
+        ) {
+          throw Object.assign(new Error(INVALID_COMPANY_NUMBER_MSG), {
+            code: COMPANY_INACTIVE,
+          });
+        }
+
         [user] = await User.create(
           [
             {
@@ -395,6 +424,9 @@ exports.register = async (req, res, next) => {
   } catch (err) {
     if (err?.code === 11000) {
       return sendError(res, "Email already registered", 409);
+    }
+    if (err?.code === COMPANY_INACTIVE) {
+      return sendError(res, INVALID_COMPANY_NUMBER_MSG, 400);
     }
     if (err?.name === "ValidationError") {
       return sendError(res, err.message, 400);
@@ -519,7 +551,15 @@ exports.login = async (req, res, next) => {
         res,
         "Your account has been deactivated, Please contact RenterChoice",
         403,
+        { code: ACCOUNT_DEACTIVATED },
       );
+    }
+
+    // Admin force reset: the old password no longer works, so say why
+    if (user.mustResetPassword) {
+      return sendError(res, PASSWORD_RESET_REQUIRED_MSG, 403, {
+        code: PASSWORD_RESET_REQUIRED,
+      });
     }
 
     const isMatch = await user.matchPassword(password);
@@ -726,16 +766,21 @@ exports.uploadProfileImage = async (req, res) => {
       return sendError(res, "User not found", 404);
     }
 
-    // Delete old avatar if exists
-    if (user.profileImage) {
-      await deleteFile(user.profileImage);
-    }
+    const previousImage = user.profileImage;
 
-    // Upload new avatar
-    const imageUrl = await uploadFile(req.file, "uploads/avatars");
+    // Upload new avatar first, so a failed upload keeps the old one
+    const imageUrl = await uploadFile(req.file, "uploads/avatars", {
+      uploadedBy: req.user._id,
+      actorId: req.impersonatedBy || req.user._id,
+    });
 
     user.profileImage = imageUrl;
     await user.save();
+
+    // Remove the replaced avatar only after the user points at the new one
+    if (previousImage && previousImage !== imageUrl) {
+      await deleteFile(previousImage);
+    }
 
     return sendSuccess(res, "Profile image updated", {
       profileImage: imageUrl,
@@ -749,6 +794,21 @@ exports.uploadProfileImage = async (req, res) => {
 // Change Password
 exports.changePassword = async (req, res, next) => {
   try {
+    // Login As session → not allowed. protect already verified the token.
+    const authHeader = req.headers.authorization || "";
+    const bearer = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : "";
+    const decoded = jwt.decode(bearer) || {};
+    if (decoded.impersonatedBy) {
+      return sendError(
+        res,
+        "Password can't be changed while signed in as another user.",
+        403,
+        { code: "IMPERSONATION_NOT_ALLOWED" },
+      );
+    }
+
     const userId = req.user.id;
     const { currentPassword, newPassword } = req.body;
 
@@ -769,15 +829,27 @@ exports.changePassword = async (req, res, next) => {
 
     const isMatch = await user.matchPassword(currentPassword);
     if (!isMatch) {
-      return sendError(res, "Current password is incorrect", 401);
+      return sendError(res, "Current password is incorrect", 401, {
+        code: "INVALID_CURRENT_PASSWORD",
+      });
     }
 
     user.password = newPassword;
 
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    markPasswordChanged(user);
 
     await user.save();
+
+    // Audit (fire-and-forget, no password values)
+    AuditService.logActivity({
+      action: "password_changed",
+      entityType: "user",
+      entityId: user._id,
+      performedBy: user._id,
+      actionDetails: "Password changed",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    }).catch(() => {});
 
     sendPasswordChangedEmail({
       to: user.email,
@@ -786,7 +858,14 @@ exports.changePassword = async (req, res, next) => {
       console.error("Password changed notice failed:", e.message),
     );
 
-    return sendSuccess(res, "Password updated successfully");
+    // Fresh token on the new session version, so this device stays signed in
+    const token = generateToken({
+      user,
+      platform: decoded.platform === "mobile" ? "mobile" : "web",
+      portal: "external",
+    });
+
+    return sendSuccess(res, "Password updated successfully", { token });
   } catch (err) {
     next(err);
   }
@@ -887,8 +966,7 @@ exports.resetPassword = async (req, res, next) => {
     user.password = password; // hashed by the pre-save hook
 
     // Log out every existing session
-    user.internalWebSessionVersion += 1;
-    user.externalWebSessionVersion += 1;
+    markPasswordChanged(user);
 
     // Invited owner proved email ownership → activate
     if (user.accountStatus === "invited") {
@@ -902,6 +980,13 @@ exports.resetPassword = async (req, res, next) => {
     user.resetPasswordOTP = undefined;
     user.resetPasswordExpires = undefined;
     user.resetPasswordOTPAttempts = 0;
+
+    // A new password also satisfies an admin force reset (passwordChangedAt:
+    // set by a force reset, or by markPasswordChanged above when the
+    // SIGNOUT_ALL_ON_PASSWORD_CHANGE flag is on)
+    user.mustResetPassword = false;
+    user.resetTokenHash = undefined;
+    user.resetTokenExpires = undefined;
 
     await user.save();
 

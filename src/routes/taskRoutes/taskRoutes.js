@@ -17,8 +17,11 @@ const {
   getAssignedToMe,
 } = require("../../controllers/taskController/taskController");
 const { protect, authorize } = require("../../middleware/authMiddleware");
-const { taskUpload } = require("../../middleware/repairUpload");
-const { TEAM_ROLES } = require("../../constants/roles");
+const { taskAttachmentUpload } = require("../../middleware/repairUpload");
+const {
+  TEAM_ROLES,
+  ALLOWED_INTERNAL_ROLES,
+} = require("../../constants/roles");
 
 const ALLOWED_ROLES = ["Admin", "OfficeAdmin", ...TEAM_ROLES];
 
@@ -27,12 +30,12 @@ router.post(
   "/create",
   protect,
   authorize(...ALLOWED_ROLES),
-  taskUpload.array("attachments"),
+  taskAttachmentUpload.task,
   createTask,
 );
 
 // Get tasks with filters + pagination
-router.get("/", protect, getTasks);
+router.get("/", protect, authorize(...ALLOWED_ROLES), getTasks);
 
 // GET Tasks by Tags (Portfolio/Building)
 router.get("/by-tags", protect, authorize(...ALLOWED_ROLES), getTasksByTags);
@@ -40,8 +43,15 @@ router.get("/by-tags", protect, authorize(...ALLOWED_ROLES), getTasksByTags);
 // Task and Todos Combine
 router.get("/my-tasks", protect, authorize(...ALLOWED_ROLES), getMyTasks);
 
-// Settings → My Tasks: tasks + to-dos assigned to the logged-in user
-router.get("/assigned-to-me", protect, getAssignedToMe);
+// Settings → My Tasks: tasks + to-dos assigned to the logged-in user.
+// Internal roles incl. Brokerage staff (their Settings shows My Tasks too);
+// the handler is always self-scoped
+router.get(
+  "/assigned-to-me",
+  protect,
+  authorize(...ALLOWED_INTERNAL_ROLES),
+  getAssignedToMe,
+);
 
 // Get Task Details by ID
 router.get("/:id", protect, authorize(...ALLOWED_ROLES), getTaskDetails);
@@ -51,7 +61,7 @@ router.put(
   "/:id",
   protect,
   authorize(...ALLOWED_ROLES),
-  taskUpload.array("attachments"),
+  taskAttachmentUpload.task,
   updateTask,
 );
 

@@ -1,7 +1,8 @@
 const crypto = require("crypto");
 
-// Invite links stay valid for 72 hours
-const INVITE_TTL_MS = 72 * 60 * 60 * 1000;
+// Invite links stay valid for 90 days (also shown in the invite email)
+const INVITE_TTL_DAYS = 90;
+const INVITE_TTL_MS = INVITE_TTL_DAYS * 24 * 60 * 60 * 1000;
 
 const hashToken = (token) =>
   crypto.createHash("sha256").update(String(token)).digest("hex");
@@ -25,6 +26,7 @@ const createInviteToken = () => {
 const createUnusablePassword = () => crypto.randomBytes(48).toString("hex");
 
 module.exports = {
+  INVITE_TTL_DAYS,
   INVITE_TTL_MS,
   hashToken,
   createInviteToken,
