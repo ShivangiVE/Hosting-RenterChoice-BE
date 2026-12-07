@@ -4,6 +4,8 @@ const modules = [
   require("./portfolio"),
   require("./ownerRequest"),
   require("./ownerChat"),
+  require("./clerkChat"),
+  require("./vendorChat"),
   require("./paymentInfo"),
   require("./security"),
   require("./fileScan"),

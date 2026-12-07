@@ -52,6 +52,14 @@ exports.sendMessage = async (req, res) => {
       });
     }
 
+    // Clerk chats too (/api/clerk-chats)
+    if (conversation.kind === "clerk") {
+      return res.status(400).json({
+        code: "USE_CLERK_CHAT_API",
+        message: "Messages in this chat can't be sent here.",
+      });
+    }
+
     //  If admin is joining for first time, add them to participants
     if (isAdmin && !isParticipant) {
       conversation.participants.push(sender._id);
@@ -105,6 +113,12 @@ exports.sendMessage = async (req, res) => {
 
     // EMIT REALTIME EVENT
     getIO().to(`conversation:${conversationId}`).emit("new_message", message);
+
+    // Vendor chats: staff unread + notifications (no-op otherwise)
+    require("../../services/vendorChatService").onMessageSaved(
+      conversation,
+      sender,
+    );
 
     return res.status(201).json({
       success: true,

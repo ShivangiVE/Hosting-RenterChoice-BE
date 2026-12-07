@@ -61,6 +61,9 @@ inspectionRequestSchema.index(
   { partialFilterExpression: { unit: { $type: "objectId" } } },
 );
 
+// A clerk's requests (clerk chats, clerk lists)
+inspectionRequestSchema.index({ assignedTo: 1, status: 1 });
+
 inspectionRequestSchema.pre("save", function (next) {
   if (this.keyIssued) {
     // Key issued → must track return
