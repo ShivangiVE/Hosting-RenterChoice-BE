@@ -1,9 +1,7 @@
-# Root .gitignore
 node_modules
 .env
+.env.*
+!.env.example
 uploads/
 backups/
-.env.example
-
-.claude/settings.local.json
 .upload-tmp/
