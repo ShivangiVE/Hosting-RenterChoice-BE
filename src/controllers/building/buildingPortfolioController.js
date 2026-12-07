@@ -139,6 +139,63 @@ const normalizeBoolean = (val) => {
   return false;
 };
 
+// ── Building type (top-level buildings only; units keep today's rules) ──
+const BUILDING_TYPES = ["single_family", "multi_family"];
+const TYPE_MISMATCH = "Building type and multi-unit don't match";
+// Core fields that don't apply to a type: never saved for it (stored values
+// stay). Every other key, template answers included, passes through.
+// pets / lawnSnow: single family only (dropped before checked; stored value kept)
+const CORE_FIELDS_NOT_FOR_TYPE = { single_family: [], multi_family: ["isCondo", "pets", "lawnSnow"] };
+
+const isBlankValue = (v) => v === undefined || v === null || v === "";
+const contradictsType = (type, isMultiUnit) =>
+  !isBlankValue(isMultiUnit) &&
+  normalizeBoolean(isMultiUnit) !== (type === "multi_family");
+
+const dropCoreFieldsNotForType = (type, data) =>
+  (CORE_FIELDS_NOT_FOR_TYPE[type] || []).forEach((key) => delete data[key]);
+
+/**
+ * Edit of a top-level building → error message or null. isMultiUnit follows
+ * the type only when the type changes, so a stored mismatch stays as it is on
+ * an unrelated edit. Mutates `data` (isMultiUnit set, fields dropped).
+ */
+async function checkBuildingTypeOnUpdate(building, data) {
+  const storedType = building.formData?.buildingType;
+  // An empty type (older buildings) is not a change
+  const typeChanged =
+    !isBlankValue(data.buildingType) && data.buildingType !== storedType;
+  if (typeChanged && !BUILDING_TYPES.includes(data.buildingType)) {
+    return "Invalid building type";
+  }
+  const type = typeChanged ? data.buildingType : storedType;
+
+  const multiChanged =
+    !isBlankValue(data.isMultiUnit) &&
+    normalizeBoolean(data.isMultiUnit) !== building.isMultiUnit;
+  if (
+    (typeChanged || multiChanged) &&
+    BUILDING_TYPES.includes(type) &&
+    contradictsType(type, data.isMultiUnit)
+  ) {
+    return TYPE_MISMATCH;
+  }
+
+  if (typeChanged) {
+    const nextIsMultiUnit = type === "multi_family";
+    if (
+      !nextIsMultiUnit &&
+      (await Building.exists({ parentBuilding: building._id }))
+    ) {
+      return "Remove or move this building's units first";
+    }
+    data.isMultiUnit = nextIsMultiUnit; // applied by the isMultiUnit step
+  }
+
+  dropCoreFieldsNotForType(type, data);
+  return null;
+}
+
 async function saveSubmission(formType, formData, userId) {
   if (formType === "building") {
     const { buildingAbbreviation, portfolio, isMultiUnit, ...restData } =
@@ -200,6 +257,89 @@ const validateBuildingNumbers = (data) =>
     .filter(([key, rule]) => !rule.pattern.test(String(data[key]).trim()))
     .map(([, rule]) => `"${rule.label}" must be a valid number`);
 
+// ── Pets (top-level buildings only; stored in formData.pets) ──
+const PET_OPTIONS = ["pet_program", "pet_friendly", "no_pets"];
+const PET_TYPES = [
+  ["canine", "Canine"],
+  ["feline", "Feline"],
+  ["caged", "Caged"],
+  ["tanked", "Tanked"],
+];
+const PET_SIZES = ["small", "medium", "large"];
+const PET_COUNT = /^\d{1,2}$/; // whole number 0–99
+const EMPTY_PET_ROW = { allowed: false, count: "", size: "", monthlyFee: "" };
+
+// Like normalizeRepairs → { value, errors }. Rows are kept only for
+// "pet_friendly" and only when allowed; everything else is stored empty.
+function normalizePets(input) {
+  const src = input && typeof input === "object" ? input : {};
+  const errors = [];
+  const option = isBlankValue(src.option) ? null : src.option;
+  if (option !== null && !PET_OPTIONS.includes(option)) {
+    errors.push("Invalid pets option");
+  }
+
+  const isFriendly = option === "pet_friendly";
+  const srcTypes = src.types && typeof src.types === "object" ? src.types : {};
+  const types = {};
+  PET_TYPES.forEach(([key, label]) => {
+    const row =
+      srcTypes[key] && typeof srcTypes[key] === "object" ? srcTypes[key] : {};
+    if (!isFriendly || normalizeBoolean(row.allowed) !== true) {
+      types[key] = { ...EMPTY_PET_ROW };
+      return;
+    }
+    const count = isBlankValue(row.count) ? "" : String(row.count).trim();
+    const size = isBlankValue(row.size) ? "" : String(row.size).trim();
+    const monthlyFee = isBlankValue(row.monthlyFee)
+      ? ""
+      : String(row.monthlyFee).trim();
+    if (count && !PET_COUNT.test(count)) {
+      errors.push(`${label}: # must be a whole number from 0 to 99`);
+    }
+    if (size && !PET_SIZES.includes(size)) {
+      errors.push(`${label}: Size must be Small, Medium or Large`);
+    }
+    if (monthlyFee && !DECIMAL_2.test(monthlyFee)) {
+      errors.push(`${label}: Monthly fee must be a valid amount`);
+    }
+    types[key] = {
+      allowed: true,
+      count: count && PET_COUNT.test(count) ? String(Number(count)) : count,
+      size,
+      monthlyFee,
+    };
+  });
+
+  return { value: { option, types }, errors };
+}
+
+// ── Lawn and Snow (top-level single family only; formData.lawnSnow) ──
+const LAWN_SNOW_RULES = {
+  whenVacant: {
+    values: ["rc", "landlord"],
+    message: "Lawn and Snow: When Vacant must be RC or Landlord",
+  },
+  whenRented: {
+    values: ["tenant", "included"],
+    message: "Lawn and Snow: When Rented must be Tenant or Included",
+  },
+};
+
+// Like normalizePets → { value, errors }. Stores exactly the two keys
+// ("" = not set); any other key is dropped.
+function normalizeLawnSnow(input) {
+  const src = input && typeof input === "object" ? input : {};
+  const errors = [];
+  const value = {};
+  Object.entries(LAWN_SNOW_RULES).forEach(([key, rule]) => {
+    const v = isBlankValue(src[key]) ? "" : src[key];
+    if (v !== "" && !rule.values.includes(v)) errors.push(rule.message);
+    value[key] = rule.values.includes(v) ? v : "";
+  });
+  return { value, errors };
+}
+
 // ========================= Buildings =========================
 // create buildings
 exports.createBuilding = async (req, res) => {
@@ -224,28 +364,41 @@ exports.createBuilding = async (req, res) => {
       if (check.error) return sendError(res, check.error, check.status);
     }
 
-    // CONDITIONAL VALIDATION: Only require buildingAbbreviation for multi_family
-    if (
-      formData.buildingType === "multi_family" &&
-      !formData.buildingAbbreviation
-    ) {
+    // Building type decides multi-unit; a contradicting isMultiUnit → 400
+    if (!BUILDING_TYPES.includes(formData.buildingType)) {
       return sendError(
         res,
-        "Building Abbreviation is required for Multi Family properties",
+        "Building type is required (Single family or Multi family)",
         400,
       );
     }
+    if (contradictsType(formData.buildingType, formData.isMultiUnit)) {
+      return sendError(res, TYPE_MISMATCH, 400);
+    }
+    formData.isMultiUnit = formData.buildingType === "multi_family";
 
-    if (
-      formData.isMultiUnit === undefined ||
-      formData.isMultiUnit === null ||
-      formData.isMultiUnit === ""
-    ) {
-      return sendError(
-        res,
-        "Please specify whether this is a Multi-Unit Building (Yes/No)",
-        400,
-      );
+    // Building Name/Number: required for both types on create
+    if (!String(formData.buildingAbbreviation ?? "").trim()) {
+      return sendError(res, "Building Name/Number is required", 400);
+    }
+
+    dropCoreFieldsNotForType(formData.buildingType, formData);
+
+    // Pets: only checked/stored when the client sends it
+    if (formData.pets !== undefined) {
+      const pets = normalizePets(formData.pets);
+      if (pets.errors.length)
+        return sendError(res, [...new Set(pets.errors)].join(", "), 400);
+      formData.pets = pets.value;
+    }
+
+    // Lawn and Snow (single family; dropped above for multi family): only
+    // checked/stored when the client sends it
+    if (formData.lawnSnow !== undefined) {
+      const lawnSnow = normalizeLawnSnow(formData.lawnSnow);
+      if (lawnSnow.errors.length)
+        return sendError(res, lawnSnow.errors.join(", "), 400);
+      formData.lawnSnow = lawnSnow.value;
     }
 
     const numberErrors = validateBuildingNumbers(formData);
@@ -620,9 +773,44 @@ exports.updateBuilding = async (req, res) => {
     const building = await Building.findById(id);
     if (!building) return sendError(res, "Building not found", 404);
 
+    // Top-level buildings only: building type rules (unit saves unchanged)
+    if (!building.parentBuilding) {
+      const typeError = await checkBuildingTypeOnUpdate(building, formData);
+      if (typeError) return sendError(res, typeError, 400);
+
+      // Pets: only checked/stored when the client sends it
+      if (formData.pets !== undefined) {
+        const pets = normalizePets(formData.pets);
+        if (pets.errors.length)
+          return sendError(res, [...new Set(pets.errors)].join(", "), 400);
+        formData.pets = pets.value;
+      }
+
+      // Lawn and Snow (single family; multi family dropped by the type check
+      // above, stored value kept): only checked/stored when the client sends it
+      if (formData.lawnSnow !== undefined) {
+        const lawnSnow = normalizeLawnSnow(formData.lawnSnow);
+        if (lawnSnow.errors.length)
+          return sendError(res, lawnSnow.errors.join(", "), 400);
+        formData.lawnSnow = lawnSnow.value;
+      }
+    } else {
+      delete formData.pets; // units: pets ignored
+      delete formData.lawnSnow; // units: Lawn and Snow ignored
+    }
+
     // Track changes
     const changes = [];
     Object.keys(formData).forEach((key) => {
+      // pets / lawnSnow are objects: compare by value so an unchanged save
+      // isn't logged
+      if (
+        (key === "pets" || key === "lawnSnow") &&
+        JSON.stringify(building.formData[key] ?? null) ===
+          JSON.stringify(formData[key])
+      ) {
+        return;
+      }
       if (building.formData[key] !== formData[key]) {
         changes.push({
           field: key,
