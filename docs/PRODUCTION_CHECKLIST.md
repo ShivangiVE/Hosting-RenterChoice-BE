@@ -231,6 +231,37 @@ The server refuses to start when:
     seeding
   - If missed: the default login is readable in the source code.
 
+## Chat (clerk ↔ owner, vendor ↔ RC)
+
+Rules and details are in `docs/chat.md`. The scripts below are dry runs by
+default; check the counts, then run them again with `--apply`. They never delete.
+
+- [ ] **IR building / unit change updates clerk chats** (code fix)
+  - Dev: open item → Production: fixed and released before chats go live
+  - If missed: when an inspection request moves to another building or unit, the
+    old building's owner keeps access to its clerk chat and the new owner has none.
+- [ ] **Chat indexes** (scripts, before or right after deploy)
+  - `node scripts/createClerkChatIndexes.js` and
+    `node scripts/createVendorChatIndexes.js`, then `--apply` if they list
+    missing indexes
+  - If missed: chat lists and the WO / SA chat tab scan the conversations
+    collection and get slow as it grows.
+- [ ] **Chat data sync** (scripts, right after deploy)
+  - `node scripts/syncClerkChatAssignees.js` and
+    `node scripts/syncVendorChatStaff.js`, then `--apply` if they list chats
+  - If missed: clerk chats of reassigned inspection requests stay with the old
+    clerk, and older vendor chats are missing their Internal Team / Office Admin
+    staff (they can still open them from the WO / SA page).
+- [ ] **Mobile app released first**
+  - Dev: not needed → Production: the app version with the clerk-chat screens,
+    the owner inbox and the vendor RC-role change is live
+  - If missed: owners don't see clerk chats in the app, and vendors see new RC
+    chats labelled as tenant chats.
+- [ ] **Chat notification email**
+  - Dev: as is → Production: no change needed
+  - Clerk-chat notifications never send email (forced off on the server).
+    Vendor-chat email is off by default; users can turn it on in settings.
+
 ## Rollback
 
 Code flags need a deploy; env vars need a restart. The order matters: with
@@ -273,3 +304,7 @@ server from starting.
 9. [ ] Change the password of a test user: the web and mobile sessions end.
 10. [ ] Watch the log for `file_scan_result`, `file_access_denied` and
         `File scan check failed` during the first day.
+11. [ ] Chat smoke test: a clerk messages an owner and the owner replies (web and
+        mobile); a vendor messages RC on a work order and an Internal Team user
+        of that office gets the notification and can reply from the WO
+        Communication tab.
