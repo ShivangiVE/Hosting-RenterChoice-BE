@@ -61,6 +61,14 @@ const PAYMENT_INFO_REVIEWER_ROLES = ["Admin", "OfficeAdmin", "InternalTeam"];
 // Who can be a Licensed Property Manager: Team Admins + internal team users
 const LPM_ELIGIBLE_ROLES = ["OfficeAdmin", ...TEAM_ROLES];
 
+// RC side of vendor ↔ RC chats (POST /api/conversations); change here only
+const VENDOR_CHAT_STAFF_ROLES = ["InternalTeam", "OfficeAdmin"];
+
+// Staff who may list / read / reply to vendor chats in WO / SA details →
+// Communication (/api/vendor-chats). Widen READ here only.
+const VENDOR_CHAT_SEND_ROLES = ["Admin", ...VENDOR_CHAT_STAFF_ROLES];
+const VENDOR_CHAT_READ_ROLES = VENDOR_CHAT_SEND_ROLES;
+
 // Who can create / change / remove team users (Office Admin routes)
 const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
 
@@ -88,6 +96,9 @@ module.exports = {
   OWNER_REQUEST_REVIEWER_ROLES,
   PAYMENT_INFO_REVIEWER_ROLES,
   LPM_ELIGIBLE_ROLES,
+  VENDOR_CHAT_STAFF_ROLES,
+  VENDOR_CHAT_SEND_ROLES,
+  VENDOR_CHAT_READ_ROLES,
   TEAM_MANAGER_ROLES,
   FORCE_RESET_SCOPED_ADMIN_ROLES,
   FORCE_RESET_TARGET_ROLES,

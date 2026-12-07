@@ -9,6 +9,12 @@ const { canAccessRepairEntity } = require("./repairScope");
 const { isBuildingInScope, isPortfolioInScope } = require("./buildingScope");
 const { getOwnerDocumentScope } = require("./ownerDocumentScope");
 const { toObjectIdString } = require("../services/audit/auditScope");
+const {
+  isClerkChat,
+  canAccessClerkChat,
+  ownerClerkChatFilter,
+} = require("./clerkChatScope");
+const { VENDOR_CHAT_FILTER, canReadVendorChat } = require("./vendorChatAccess");
 
 // Who may use a conversation / live work order room. Existing rules only.
 
@@ -73,6 +79,8 @@ const canAccessOwnerChat = async (user, conversation) => {
  * Other roles: participation is enough. Resolved per call, never cached.
  */
 const isConversationInScope = async (user, conversation) => {
+  // Clerk chats (any role): the clerk, or the owner while in scope
+  if (isClerkChat(conversation)) return canAccessClerkChat(user, conversation);
   if (user.role !== "Owner") return true;
   if (isOwnerChat(conversation)) return canAccessOwnerChat(user, conversation);
   const { workOrder, serviceAgreement } = conversation;
@@ -121,10 +129,12 @@ const conversationScopeFilter = async (user) => {
     $or: [
       {
         portfolio: null,
+        kind: null, // clerk chats only through the branch below
         workOrder: { $in: [null, ...wos] },
         serviceAgreement: { $in: [null, ...sas] },
       },
       ownerChatFilter(user._id, ownerScope),
+      ownerClerkChatFilter(user._id, ownerScope),
     ],
   };
 };
@@ -144,18 +154,29 @@ const canJoinWorkOrderRoom = (user, workOrderId) =>
 /**
  * join_conversation: participant, and in scope for an owner.
  * Owner chats: whoever may open them (staff are not participants).
+ * Vendor chats: also staff who may read them in WO / SA details.
  */
 const canJoinConversation = async (user, conversationId) => {
   const conversation = await Conversation.findOne({
     _id: conversationId,
-    $or: [{ participants: user._id }, { portfolio: { $ne: null } }],
+    $or: [
+      { participants: user._id },
+      { portfolio: { $ne: null } },
+      VENDOR_CHAT_FILTER,
+    ],
   })
-    .select("workOrder serviceAgreement owner portfolio building")
+    .select(
+      "type participants workOrder serviceAgreement owner portfolio building kind clerk contact participantType unit inspectionRequest",
+    )
     .lean();
   if (!conversation) return false;
-  return isOwnerChat(conversation)
-    ? canAccessOwnerChat(user, conversation)
-    : isConversationInScope(user, conversation);
+  if (isClerkChat(conversation)) return canAccessClerkChat(user, conversation);
+  if (isOwnerChat(conversation)) return canAccessOwnerChat(user, conversation);
+  // Not a participant: only staff who can read this vendor chat
+  if (!isParticipant(conversation, user._id)) {
+    return canReadVendorChat(user, conversation);
+  }
+  return isConversationInScope(user, conversation);
 };
 
 const LABELS = {

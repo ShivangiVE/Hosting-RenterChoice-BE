@@ -232,6 +232,8 @@ workOrderSchema.index(
   { unit: 1, status: 1, createdAt: -1 },
   { partialFilterExpression: { unit: { $type: "objectId" } } },
 );
+// Work orders a user created, per building (clerk chats)
+workOrderSchema.index({ createdBy: 1, building: 1 });
 // File access: stored URL → record (utils/fileAccess)
 workOrderSchema.index({ "attachments.url": 1 });
 workOrderSchema.index({ fileUrl: 1 }, { sparse: true });

@@ -7,6 +7,23 @@ const {
   conversationTargetError,
   isConversationInScope,
 } = require("../../utils/conversationAccess");
+const { findVendorChatStaffIds } = require("../../utils/vendorChatStaff");
+
+// Staff-side unread state of vendor chats (/api/vendor-chats): never in these
+// responses, so they stay exactly as before
+const STAFF_ONLY_FIELDS = "-unread -lastReadAt";
+
+// Staff added to a vendor chat join its live room now (not only on reconnect)
+const joinConversationRoom = (conversationId, userIds) => {
+  try {
+    const io = require("../../../socket").getIO();
+    userIds.forEach((id) =>
+      io.in(`user:${id}`).socketsJoin(`conversation:${conversationId}`),
+    );
+  } catch {
+    // socket not ready: they join on their next connect
+  }
+};
 
 /**
  * CREATE or GET conversation
@@ -92,7 +109,8 @@ const {
 
 /**
  * CREATE or GET conversation
- * - Vendor → ALL RepairsTeam members (GROUP)
+ * - Vendor → RC (GROUP): active VENDOR_CHAT_STAFF_ROLES users in scope of
+ *   the WO / SA / vendor's company, plus Admins
  * - Vendor → Tenant (direct, requires workOrder)
  * - Tenant → RC (can be group or assigned member)
  */
@@ -154,15 +172,9 @@ exports.createConversation = async (req, res) => {
 
       // VENDOR → REPAIRS TEAM — SERVICE AGREEMENT (GROUP CHAT)
       if (serviceAgreementId) {
-        const repairTeamMembers = await User.find({
-          role: "RepairsTeam",
-        }).select("_id role");
-
-        if (repairTeamMembers.length === 0) {
-          return res.status(404).json({
-            message: "No Repairs Team members found",
-          });
-        }
+        // RC side: active Internal Team / Office Admin who can see this SA
+        // (none in scope → vendor + Admins only)
+        const staffIds = await findVendorChatStaffIds({ serviceAgreementId });
 
         const adminUsers = await User.find({ role: "Admin" }).select(
           "_id role",
@@ -170,7 +182,7 @@ exports.createConversation = async (req, res) => {
 
         const allParticipantIds = [
           sender._id,
-          ...repairTeamMembers.map((m) => m._id),
+          ...staffIds,
           ...adminUsers.map((a) => a._id),
         ];
 
@@ -178,7 +190,7 @@ exports.createConversation = async (req, res) => {
           type: "group",
           serviceAgreement: serviceAgreementId,
           participants: { $all: [sender._id] },
-        });
+        }).select(STAFF_ONLY_FIELDS);
 
         if (conversation) {
           const currentParticipants = conversation.participants.map((p) =>
@@ -189,8 +201,13 @@ exports.createConversation = async (req, res) => {
           );
 
           if (newParticipants.length > 0) {
-            conversation.participants = allParticipantIds;
-            await conversation.save();
+            // Add only: existing participants (e.g. RepairsTeam) stay
+            conversation = await Conversation.findByIdAndUpdate(
+              conversation._id,
+              { $addToSet: { participants: { $each: newParticipants } } },
+              { new: true, projection: STAFF_ONLY_FIELDS },
+            );
+            joinConversationRoom(conversation._id, newParticipants);
           }
         } else {
           conversation = await Conversation.create({
@@ -198,6 +215,7 @@ exports.createConversation = async (req, res) => {
             type: "group",
             serviceAgreement: serviceAgreementId,
           });
+          joinConversationRoom(conversation._id, allParticipantIds.slice(1));
         }
 
         return res.status(200).json({
@@ -210,18 +228,11 @@ exports.createConversation = async (req, res) => {
       // VENDOR → REPAIRS TEAM (GROUP CHAT)
       // ========================================
 
-      // Find ALL repair team members
-      const repairTeamMembers = await User.find({
-        role: "RepairsTeam",
-        // Optional: Add filters for active/enabled users
-        // isActive: true
-      }).select("_id role");
-
-      if (repairTeamMembers.length === 0) {
-        return res.status(404).json({
-          message: "No Repairs Team members found",
-        });
-      }
+      // RC side: active Internal Team / Office Admin who can see this WO, or
+      // (general chat) the vendor's company. None in scope → vendor + Admins
+      const staffIds = await findVendorChatStaffIds(
+        workOrderId ? { workOrderId } : { companyId: sender.company },
+      );
 
       // ADD: Find all Admin users to include them
       const adminUsers = await User.find({
@@ -230,7 +241,7 @@ exports.createConversation = async (req, res) => {
 
       const allParticipantIds = [
         sender._id,
-        ...repairTeamMembers.map((m) => m._id),
+        ...staffIds,
         ...adminUsers.map((a) => a._id),
       ];
 
@@ -240,7 +251,7 @@ exports.createConversation = async (req, res) => {
         workOrder: workOrderId || null,
          serviceAgreement: null,
         participants: { $all: [sender._id] },
-      });
+      }).select(STAFF_ONLY_FIELDS);
 
       if (conversation) {
         const currentParticipants = conversation.participants.map((p) =>
@@ -251,8 +262,13 @@ exports.createConversation = async (req, res) => {
         );
 
         if (newParticipants.length > 0) {
-          conversation.participants = allParticipantIds;
-          await conversation.save();
+          // Add only: existing participants (e.g. RepairsTeam) stay
+          conversation = await Conversation.findByIdAndUpdate(
+            conversation._id,
+            { $addToSet: { participants: { $each: newParticipants } } },
+            { new: true, projection: STAFF_ONLY_FIELDS },
+          );
+          joinConversationRoom(conversation._id, newParticipants);
         }
       } else {
         // Create new group conversation
@@ -262,6 +278,7 @@ exports.createConversation = async (req, res) => {
           workOrder: workOrderId || null,
           serviceAgreement: null,
         });
+        joinConversationRoom(conversation._id, allParticipantIds.slice(1));
       }
 
       return res.status(200).json({
@@ -340,11 +357,15 @@ exports.getConversations = async (req, res) => {
     const filter = {
       participants: userId,
       lastMessage: { $ne: null },
+      kind: null, // clerk chats are listed by /api/clerk-chats
       ...(await conversationScopeFilter(req.user)),
     };
 
     const [conversations, total] = await Promise.all([
       Conversation.find(filter)
+        // An owner's own owner chats keep their unread fields (as before);
+        // owners are never in vendor chats
+        .select(req.user.role === "Owner" ? {} : STAFF_ONLY_FIELDS)
         .populate("participants", "preferredName role profileImage")
         .populate({
           path: "workOrder",
@@ -395,7 +416,9 @@ exports.getConversationByWorkOrder = async (req, res) => {
     const conversation = await Conversation.findOne({
       workOrder: workOrderId,
       participants: userId,
+      kind: null, // a clerk chat about this WO is not this chat
     })
+      .select(STAFF_ONLY_FIELDS)
       .populate("participants", "preferredName role profileImage")
       .populate("lastMessage");
 
@@ -424,6 +447,7 @@ exports.getConversationByServiceAgreement = async (req, res) => {
       serviceAgreement: serviceAgreementId,
       participants: userId,
     })
+      .select(STAFF_ONLY_FIELDS)
       .populate("participants", "preferredName role profileImage")
       .populate("lastMessage");
 
@@ -450,7 +474,8 @@ exports.getMessages = async (req, res) => {
     const userId = req.user._id;
 
     const conversation = await Conversation.findById(conversationId);
-    if (!conversation) {
+    // Clerk chats are read through /api/clerk-chats
+    if (!conversation || conversation.kind === "clerk") {
       return res.status(404).json({ message: "Conversation not found" });
     }
 
