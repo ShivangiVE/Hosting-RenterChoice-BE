@@ -304,6 +304,7 @@ exports.impersonateOfficeAdmin = async (req, res) => {
         email: targetUser.email,
         preferredName: targetUser.preferredName,
         role: targetUser.role,
+        isLPM: Boolean(targetUser.isLPM),
       },
     });
   } catch (error) {

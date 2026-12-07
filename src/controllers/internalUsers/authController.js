@@ -70,6 +70,7 @@ exports.loginInternal = async (req, res, next) => {
       profileImage: user.profileImage,
       email: user.email,
       role: user.role,
+      isLPM: Boolean(user.isLPM),
       defaultRepairTab: user.defaultRepairTab,
       itemsPerPagePreference: user.itemsPerPagePreference,
       token,
@@ -223,14 +224,17 @@ const PROFILE_FIELDS = [
   "contactInfo",
   "emailSignature",
 ];
-const PROFILE_SELECT = `email role profileImage ${PROFILE_FIELDS.join(" ")}`;
+const PROFILE_SELECT = `email role profileImage isLPM ${PROFILE_FIELDS.join(" ")}`;
 
 // GET /profile → load Settings → My Profile
 exports.getProfile = async (req, res, next) => {
   try {
     const user = await User.findById(req.user.id).select(PROFILE_SELECT).lean();
     if (!user) return sendError(res, "User not found", 404);
-    return sendSuccess(res, "Profile fetched", user);
+    return sendSuccess(res, "Profile fetched", {
+      ...user,
+      isLPM: Boolean(user.isLPM),
+    });
   } catch (err) {
     next(err);
   }
