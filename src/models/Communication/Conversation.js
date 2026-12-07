@@ -34,6 +34,20 @@ const conversationSchema = new mongoose.Schema(
     lastStaffSender: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     unread: { type: perSide(Number), default: undefined },
     lastReadAt: { type: perSide(Date), default: undefined },
+
+    // ── Clerk chats only (services/clerkChatService): Inspection Clerk ↔
+    // owner (tenant later) about ONE inspection request OR ONE work order
+    // (`workOrder` above). `building` = top-level building; unread / lastReadAt
+    // reuse the sides: owner = contact, staff = clerk. No defaults. ──
+    kind: { type: String, enum: ["clerk"] },
+    clerk: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    contact: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    participantType: { type: String, enum: ["owner", "tenant"] },
+    unit: { type: mongoose.Schema.Types.ObjectId, ref: "Building" },
+    inspectionRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "InspectionRequest",
+    },
   },
   { timestamps: true },
 );
@@ -53,5 +67,38 @@ conversationSchema.index(
 conversationSchema.index({ portfolio: 1, lastMessageAt: -1 });
 conversationSchema.index({ portfolio: 1, building: 1, lastMessageAt: -1, _id: -1 });
 conversationSchema.index({ building: 1, lastMessageAt: -1 });
+
+// Clerk chats: one thread per clerk + contact + place + IR / WO
+const CLERK_CHATS_ONLY = { partialFilterExpression: { kind: "clerk" } };
+conversationSchema.index(
+  {
+    clerk: 1,
+    contact: 1,
+    building: 1,
+    unit: 1,
+    inspectionRequest: 1,
+    workOrder: 1,
+  },
+  { unique: true, name: "clerk_chat_key", ...CLERK_CHATS_ONLY },
+);
+// Lists (clerk side / owner side)
+conversationSchema.index(
+  { clerk: 1, lastMessageAt: -1, _id: -1 },
+  CLERK_CHATS_ONLY,
+);
+conversationSchema.index(
+  { contact: 1, lastMessageAt: -1, _id: -1 },
+  CLERK_CHATS_ONLY,
+);
+
+// Vendor chats by WO / SA (staff lists in WO / SA details → Communication)
+conversationSchema.index(
+  { workOrder: 1 },
+  { partialFilterExpression: { workOrder: { $type: "objectId" } } },
+);
+conversationSchema.index(
+  { serviceAgreement: 1 },
+  { partialFilterExpression: { serviceAgreement: { $type: "objectId" } } },
+);
 
 module.exports = mongoose.model("Conversation", conversationSchema);

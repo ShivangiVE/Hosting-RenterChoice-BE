@@ -138,6 +138,10 @@ const toChatDTO = (c, side) => ({
 
 const plain = (doc) => (typeof doc?.toObject === "function" ? doc.toObject() : doc);
 
+// Owner Communication inbox (clerkChatService.listOwnerInbox): same rows
+exports.toOwnerChatDTO = toChatDTO;
+exports.OWNER_CHAT_POPULATE = CHAT_POPULATE;
+
 // ─── Loading ────────────────────────────────────────────────────────────────
 /** The chat, or 404 when missing / not an owner chat / not accessible */
 const loadChat = async (user, id) => {

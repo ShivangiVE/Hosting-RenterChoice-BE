@@ -94,15 +94,20 @@ const getCategoryPreference = async (userId, categoryKey) => {
   }
 
   const pref = await getPreferences(userId);
-  return (
+  const saved =
     pref.categories.get(categoryKey) || {
       emailEnabled: false,
       inAppEnabled: true,
       pushEnabled: true,
       appFrequency: "immediately",
       emailFrequency: "immediately",
-    }
-  );
+    };
+  if (!categoryDef?.emailDisabled) return saved;
+
+  // No email for this category (also no digest), whatever is saved
+  const plainPref =
+    typeof saved.toObject === "function" ? saved.toObject() : saved;
+  return { ...plainPref, emailEnabled: false };
 };
 
 const getSnoozeSettings = async (userId) => {

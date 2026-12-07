@@ -39,6 +39,7 @@ const {
   createNotification,
   resolveNotificationsForEntity,
 } = require("../../services/notificationService");
+const clerkChatService = require("../../services/clerkChatService");
 const { validateFutureOrTodayDate } = require("../../utils/dateValidator");
 const {
   assertVendorAccepted,
@@ -3720,6 +3721,8 @@ exports.updateInspectionRequest = async (req, res) => {
 
     // STEP 5: Fire notification after response if assignee changed
     if (assigneeChanged) {
+      // Clerk chats move to the new clerk (never throws, never fails this request)
+      clerkChatService.onInspectionRequestReassigned(id, newAssignedTo);
       try {
         await createNotification({
           user: newAssignedTo,

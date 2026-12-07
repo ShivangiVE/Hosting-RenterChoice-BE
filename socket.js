@@ -261,6 +261,14 @@ module.exports = {
             });
           }
 
+          // Clerk chats are sent over HTTP only (/api/clerk-chats)
+          if (convo.kind === "clerk") {
+            return socket.emit("chat_error", {
+              code: "USE_CLERK_CHAT_API",
+              message: "Messages in this chat can't be sent here.",
+            });
+          }
+
           // Fetch participant roles
           const participants = await User.find({
             _id: { $in: convo.participants },
@@ -290,7 +298,7 @@ module.exports = {
             return socket.emit("chat_error", {
               code: "CHAT_BLOCKED",
               message:
-                "Chat with tenant is closed after work order closure. You can still contact Repairs Team.",
+                "Chat with tenant is closed after work order closure. You can still contact the RC team.",
             });
           }
 
@@ -309,6 +317,12 @@ module.exports = {
 
           // Emit to ALL participants in the conversation room
           io.to(`conversation:${conversationId}`).emit("new_message", msg);
+
+          // Vendor chats: staff unread + notifications (no-op otherwise)
+          require("./src/services/vendorChatService").onMessageSaved(
+            convo,
+            sender,
+          );
         } catch (err) {
           console.error("Socket send_message error:", err?.name); // never the text
           socket.emit("chat_error", {
