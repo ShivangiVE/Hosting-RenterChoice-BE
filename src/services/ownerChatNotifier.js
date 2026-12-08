@@ -2,6 +2,7 @@ const Notification = require("../models/Notification");
 const Portfolio = require("../models/Portfolio");
 const User = require("../models/User");
 const resolveTeamUserIds = require("../utils/resolveTeamUserIds");
+const { findCreatorForTeamScope } = require("../utils/teamAnchor");
 const {
   canAccessOwnerChat,
   isOwnerChatOpen,
@@ -30,9 +31,8 @@ const findTeamUsers = async (portfolioId) => {
   const portfolio = await Portfolio.findById(portfolioId)
     .select("createdBy")
     .lean();
-  const creator = portfolio?.createdBy
-    ? await User.findById(portfolio.createdBy).select("_id role").lean()
-    : null;
+  // Deleted primary Team Admin → stand-in, so additional admins still count
+  const creator = await findCreatorForTeamScope(portfolio?.createdBy, "_id role");
   const teamIds = creator ? await resolveTeamUserIds(creator) : null;
   if (!Array.isArray(teamIds)) return activeAdmins();
 

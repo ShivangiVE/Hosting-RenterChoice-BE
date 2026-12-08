@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const { getTeamAnchorId } = require("./teamAnchor");
 
 /**
  * Returns an array of user IDs that the requesting user is allowed to see data for.
@@ -33,12 +34,14 @@ const resolveTeamUserIds = async (reqUser) => {
   }
 
   if (role === "OfficeAdmin") {
-    // OfficeAdmin sees: themselves + their team members
+    // OfficeAdmin sees: themselves + their team members.
+    // Acting Admin → the original Team Admin's team (they are a member of it).
+    const anchorId = await getTeamAnchorId(reqUser);
     const teamMembers = await User.find({
-      createdBy: _id,
+      createdBy: anchorId,
     }).select("_id");
 
-    return [_id, ...teamMembers.map((m) => m._id)];
+    return [anchorId, ...teamMembers.map((m) => m._id)];
   }
 
   // Any team role (AccountsTeam, RepairsTeam, etc.)
