@@ -7,6 +7,7 @@ const {
   toStatusLabel,
 } = require("../../utils/contactCardStatus");
 const { sendError, sendSuccess } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const User = require("../../models/User");
 const { createOwnerUser } = require("../../utils/createOwnerUser");
 const { getContactCardScope } = require("../../utils/contactCardScope");
@@ -135,7 +136,6 @@ exports.createContact = async (req, res) => {
 exports.getContactsList = async (req, res) => {
   try {
     const {
-      search = "",
       contactType,
       status,
       page = 1,
@@ -143,6 +143,9 @@ exports.getContactsList = async (req, res) => {
       sortBy = "createdAt",
       sortOrder = "desc",
     } = req.query;
+    // Non-strings (e.g. ?search[$ne]=x) count as empty; escaped before $regex
+    const search = typeof req.query.search === "string" ? req.query.search : "";
+    const searchPattern = escapeRegex(search);
 
     const skip = (page - 1) * limit;
 
@@ -164,7 +167,7 @@ exports.getContactsList = async (req, res) => {
 
     if (search) {
       companyQuery.companyNameNormalized = {
-        $regex: search.toLowerCase(),
+        $regex: searchPattern.toLowerCase(),
         $options: "i",
       };
     }
@@ -176,8 +179,8 @@ exports.getContactsList = async (req, res) => {
 
     if (search) {
       contactsQuery.$or = [
-        { preferredName: { $regex: search, $options: "i" } },
-        { primaryEmail: { $regex: search, $options: "i" } },
+        { preferredName: { $regex: searchPattern, $options: "i" } },
+        { primaryEmail: { $regex: searchPattern, $options: "i" } },
       ];
     }
 
