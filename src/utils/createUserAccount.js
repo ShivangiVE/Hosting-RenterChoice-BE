@@ -131,6 +131,7 @@ const createUserAccount = async (
 };
 
 module.exports = {
+  EMAIL_RE,
   createUserAccount,
   parseNewUserInput,
   toCreatedUser,
