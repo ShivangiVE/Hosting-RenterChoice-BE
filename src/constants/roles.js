@@ -72,6 +72,10 @@ const VENDOR_CHAT_READ_ROLES = VENDOR_CHAT_SEND_ROLES;
 // Who can create / change / remove team users (Office Admin routes)
 const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
 
+// Temporary Team Admin cover ("Acting Admin", My Team → Promote). Who the
+// original Team Admin may promote — widen here only (must stay ⊆ TEAM_ROLES).
+const ADMIN_DELEGATION_ELIGIBLE_ROLES = [INTERNAL_TEAM];
+
 // Lower admins allowed to run a scoped force password reset (when enabled)
 const FORCE_RESET_SCOPED_ADMIN_ROLES = ["BrokerageAdmin", "OfficeAdmin"];
 
@@ -100,6 +104,7 @@ module.exports = {
   VENDOR_CHAT_SEND_ROLES,
   VENDOR_CHAT_READ_ROLES,
   TEAM_MANAGER_ROLES,
+  ADMIN_DELEGATION_ELIGIBLE_ROLES,
   FORCE_RESET_SCOPED_ADMIN_ROLES,
   FORCE_RESET_TARGET_ROLES,
 };

@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const User = require("../../models/User");
 const Team = require("../../models/Team");
+const { getTeamAnchorId } = require("../teamAnchor");
 const {
   ALL_ROLES,
   INTERNAL_ROLES,
@@ -198,6 +199,15 @@ async function resolveActorOrg(actor) {
         ? "expansion"
         : null;
   if (!teamType) return null;
+
+  // Acting Team Admin → the original Team Admin's team (never their own)
+  if (teamType === "expansion") {
+    const anchorId = await getTeamAnchorId(actor);
+    if (anchorId && String(anchorId) !== String(actor._id)) {
+      actor = await User.findById(anchorId).select("_id team").lean();
+      if (!actor) return null;
+    }
+  }
 
   let team = null;
   if (actor.team && mongoose.isValidObjectId(actor.team)) {

@@ -18,6 +18,8 @@ const { buildTeamUserProfileHandlers } = require("../../utils/teamUserProfile");
 
 const INTERNAL_ROLES = ["OfficeAdmin", ...TEAM_ROLES];
 const IMPERSONATABLE_ROLES = ["OfficeAdmin", "BrokerageAdmin"];
+// Acting Admins (temporary Team Admin cover) are team members, not Team Admins
+const NOT_ACTING_ADMIN = { "adminDelegation.teamAdminId": { $exists: false } };
 
 exports.createBrokerageAdmin = async (req, res) => {
   try {
@@ -121,7 +123,7 @@ exports.getAllUsers = async (req, res) => {
 // Get all Office Admin
 exports.getOfficeAdmins = async (req, res) => {
   try {
-    const admins = await User.find({ role: "OfficeAdmin" })
+    const admins = await User.find({ role: "OfficeAdmin", ...NOT_ACTING_ADMIN })
       .select("preferredName email team")
       .populate("team", "businessLegalName")
       .lean();
@@ -150,9 +152,10 @@ exports.getOfficeAdmins = async (req, res) => {
 // Get Users as per office admin team
 exports.getTeamsGroupedByOfficeAdmin = async (req, res) => {
   try {
-    const officeAdmins = await User.find({ role: "OfficeAdmin" }).select(
-      "_id preferredName email",
-    );
+    const officeAdmins = await User.find({
+      role: "OfficeAdmin",
+      ...NOT_ACTING_ADMIN,
+    }).select("_id preferredName email");
 
     const result = [];
 
@@ -246,6 +249,7 @@ exports.getLoginAsTargets = async (req, res) => {
     const unlinked = await User.find({
       role: { $in: IMPERSONATABLE_ROLES },
       _id: { $nin: linkedIds },
+      ...NOT_ACTING_ADMIN, // a team member covering, not a legacy admin
     })
       .select(adminFields)
       .sort({ preferredName: 1 })
@@ -348,13 +352,21 @@ exports.deleteUser = async (req, res) => {
 exports.updateUserRole = async (req, res) => {
   try {
     const { role } = req.body;
-    const user = await User.findByIdAndUpdate(
-      req.params.id,
+    // An Acting Admin's role only changes through My Team → Remove admin
+    const user = await User.findOneAndUpdate(
+      { _id: req.params.id, ...NOT_ACTING_ADMIN },
       { role },
       { new: true },
     ).select("-password");
 
     if (!user) {
+      if (await User.exists({ _id: req.params.id })) {
+        return sendError(
+          res,
+          "This user is an Acting Admin. Remove their admin access in My Team first.",
+          409,
+        );
+      }
       return sendError(res, "User not found", 404);
     }
 

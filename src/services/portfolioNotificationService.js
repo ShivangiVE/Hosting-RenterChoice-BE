@@ -1,6 +1,7 @@
 const NOTIFICATION_TYPES = require("../constants/notificationTypes");
 const User = require("../models/User");
 const { createNotification } = require("./notificationService");
+const { actingAdminFilter } = require("../utils/teamAnchor");
 
 const EVENT_OWNER_LINKED = "PORTFOLIO_OWNER_LINKED";
 
@@ -17,7 +18,16 @@ async function getPortfolioOfficeRecipients(portfolio) {
     })
       .select("_id role")
       .lean();
-    if (officeAdmins.length) return officeAdmins;
+    if (officeAdmins.length) {
+      // + the team's Acting Admin (covers while the Team Admin is away)
+      const actingAdmins = await User.find({
+        ...actingAdminFilter({ $in: officeAdmins.map((a) => a._id) }),
+        isActive: true,
+      })
+        .select("_id role")
+        .lean();
+      return [...officeAdmins, ...actingAdmins];
+    }
   }
 
   return User.find({ role: "Admin", isActive: true }).select("_id role").lean();
