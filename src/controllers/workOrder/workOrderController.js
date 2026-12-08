@@ -83,13 +83,16 @@ const {
 } = require("../../utils/serviceAgreementNumbering");
 const { computeNextCycleDates } = require("../../utils/dateMath");
 const {
-  scheduleAcceptDeclineReminder,
   resolveAcceptDeclineReminder,
   scheduleTenantContactReminder,
   applyDynamicStatusChangeSideEffects,
   scheduleInvoiceVendorReminder,
   scheduleKeyReturnReminder,
 } = require("../../services/workOrderReminderService");
+const {
+  notifyVendorAssigned,
+  notifyVendorAssignedSA,
+} = require("../../services/vendorAssignmentNotifier");
 const AuditService = require("../../services/auditService");
 const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
 const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
@@ -367,14 +370,6 @@ exports.createWorkOrder = withUploadCleanup(async (req, res) => {
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
-
       vendorResponses = vendorIds.map((userId) => ({
         user: userId,
         response: "pending",
@@ -443,38 +438,6 @@ exports.createWorkOrder = withUploadCleanup(async (req, res) => {
     return sendError(res, err.message || "Failed to create work order", 500);
   }
 });
-
-// Shared fan-out notifier
-async function notifyVendorAssigned(workOrder, vendorIds) {
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      createNotification({
-        user: vendorId,
-        role: "Vendor",
-        type: "WORK_ORDER_ASSIGNED",
-        title: "New Work Order Available",
-        message: `A new work order (${workOrder.workOrderNumber}) is available. Please Accept or Decline.`,
-        entityType: "WorkOrder",
-        entityId: workOrder._id,
-      }),
-    ),
-  );
-
-  const io = getIO();
-  vendorIds.forEach((vendorId) => {
-    io.to(`user:${vendorId.toString()}`).emit("vendor:new-work-order", {
-      workOrderId: workOrder._id,
-      workOrderNumber: workOrder.workOrderNumber,
-    });
-  });
-
-  // ── REMINDER ENGINE: every 24h for 2 business days until they respond ──
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      scheduleAcceptDeclineReminder(workOrder, vendorId),
-    ),
-  );
-}
 
 // Get all work orders
 exports.getWorkOrders = async (req, res) => {
@@ -1452,13 +1415,6 @@ exports.updateWorkOrder = withUploadCleanup(async (req, res) => {
       if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       const defaultStatus = await WODynamicStatus.findOne({ isDefault: true });
       if (!defaultStatus) {
@@ -3221,13 +3177,6 @@ exports.reassignWorkOrder = async (req, res) => {
       vendorIdsToNotify = [vendorUser._id];
     } else {
       const vendorIds = await resolveCompanyVendorIds(assignTo);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       workOrder.assignmentType = "company";
       workOrder.assignedCompany = assignTo;
@@ -4027,14 +3976,6 @@ exports.createServiceAgreement = withUploadCleanup(async (req, res) => {
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
-
       vendorResponses = vendorIds.map((userId) => ({
         user: userId,
         response: "pending",
@@ -4130,31 +4071,6 @@ exports.createServiceAgreement = withUploadCleanup(async (req, res) => {
     );
   }
 });
-
-// Shared fan-out notifier for Service Agreements (mirrors notifyVendorAssigned for WorkOrder)
-async function notifyVendorAssignedSA(serviceAgreement, vendorIds) {
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      createNotification({
-        user: vendorId,
-        role: "Vendor",
-        type: "SERVICE_AGREEMENT_ASSIGNED",
-        title: "New Service Agreement Available",
-        message: `A new service agreement (${serviceAgreement.serviceAgreementNumber}) is available. Please Accept or Decline.`,
-        entityType: "ServiceAgreement",
-        entityId: serviceAgreement._id,
-      }),
-    ),
-  );
-
-  const io = getIO();
-  vendorIds.forEach((vendorId) => {
-    io.to(`user:${vendorId.toString()}`).emit("vendor:new-service-agreement", {
-      serviceAgreementId: serviceAgreement._id,
-      serviceAgreementNumber: serviceAgreement.serviceAgreementNumber,
-    });
-  });
-}
 
 // Get all service agreements
 exports.getServiceAgreements = async (req, res) => {
@@ -5056,13 +4972,6 @@ exports.updateServiceAgreement = withUploadCleanup(async (req, res) => {
       if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       updateData.assignmentType = "company";
       updateData.assignedCompany = incomingCompany;
@@ -5370,13 +5279,6 @@ exports.reassignServiceAgreement = async (req, res) => {
       }
 
       const vendorIds = await resolveCompanyVendorIds(assignTo);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
       sa.assignmentType = "company";
       sa.assignedCompany = assignTo;
       sa.vendor = null;

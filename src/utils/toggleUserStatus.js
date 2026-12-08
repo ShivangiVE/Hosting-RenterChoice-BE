@@ -3,6 +3,9 @@ const User = require("../models/User");
 const UserStatusLog = require("../models/UserStatusLog");
 const { sendSuccess, sendError } = require("./response");
 const endUserSessions = require("./endUserSessions");
+const {
+  catchUpVendorAssignmentsSafe,
+} = require("../services/vendorAssignmentCatchUp");
 
 /**
  * Activate / deactivate a user (shared by Master Admin + My Team).
@@ -119,6 +122,11 @@ exports.toggleUserStatus = async (req, res, options = {}) => {
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"],
     });
+
+    // A re-activated vendor joins their company's assignments still awaiting acceptance
+    if (newStatus && targetUser.role === "Vendor") {
+      catchUpVendorAssignmentsSafe([targetUser._id]);
+    }
 
     return sendSuccess(res, `User ${action} successfully`, {
       userId: targetUser._id,
