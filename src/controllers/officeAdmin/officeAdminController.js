@@ -1,11 +1,10 @@
 const mongoose = require("mongoose");
-const {
-  TEAM_ROLES,
-  ADMIN_DELEGATION_ELIGIBLE_ROLES,
-} = require("../../constants/roles");
+const { TEAM_ROLES } = require("../../constants/roles");
 const User = require("../../models/User");
-const AuditService = require("../../services/auditService");
-const endUserSessions = require("../../utils/endUserSessions");
+const {
+  promoteActingAdmin,
+  demoteActingAdmin,
+} = require("../../services/adminDelegationService");
 const {
   getTeamAnchorId,
   isActingAdmin,
@@ -23,7 +22,6 @@ const {
   trySendUserInvite,
   resendUserInvite,
   createdWithInviteMessage,
-  isInvitePending,
   withInvitePending,
 } = require("../../utils/userInvite");
 
@@ -507,162 +505,33 @@ exports.updateInternalUserRole = async (req, res) => {
 // of their own team with an accepted invite; one Acting Admin per team.
 const ACTING_ADMIN_FIELDS = `${MEMBER_DETAIL_FIELDS} adminDelegation`;
 
-// Shared guards → null when allowed, else { status, message, code? }
-const checkDelegationActor = async (req) => {
-  if (req.isImpersonated) {
-    return {
-      status: 403,
-      message: "This action isn't available while using Login As.",
-      code: "IMPERSONATION_NOT_ALLOWED",
-    };
-  }
-  if (!mongoose.isValidObjectId(req.params.id)) {
-    return { status: 400, message: "Invalid user id" };
-  }
-  if (String(req.params.id) === String(req.user._id)) {
-    return { status: 400, message: "You can't change your own admin access" };
-  }
-  if (isActingAdmin(req.user)) {
-    return {
-      status: 403,
-      message: "Only the Team Admin can change admin access",
-    };
-  }
+// Login As → id → self → (Acting Admin → 403) → password: see the service
+const onlyOriginalTeamAdmin = async (req) =>
+  isActingAdmin(req.user)
+    ? { status: 403, message: "Only the Team Admin can change admin access" }
+    : null;
 
-  const { password } = req.body || {};
-  if (typeof password !== "string" || !password) {
-    return {
-      status: 400,
-      message: "Password is required to perform this action",
-    };
-  }
-  const performer = await User.findById(req.user._id).select("+password");
-  if (!performer || !(await performer.matchPassword(password))) {
-    return { status: 403, message: "Incorrect password. Action not permitted." };
-  }
-  return null;
-};
+const ownTeam = async (req) => ({ teamAdminId: req.user._id });
 
 const sendGuardError = (res, guard) =>
   sendError(res, guard.message, guard.status, guard.code && { code: guard.code });
 
-// Who / whom / when — an audit failure never fails the request
-const auditDelegation = (req, user, details, oldRole, newRole) =>
-  AuditService.logActivity({
-    entityType: "user",
-    entityId: user._id,
-    action: "updated",
-    actionDetails: details,
-    changes: [{ field: "role", oldValue: oldRole, newValue: newRole }],
-    performedBy: req.user._id,
-    ipAddress: req.ip,
-    userAgent: req.get?.("User-Agent"),
-  }).catch((e) => console.error("Admin delegation audit failed:", e?.name));
-
-const CHANGED_MESSAGE =
-  "This team member was changed by someone else. Refresh and try again.";
-
 // POST /api/officeAdmin/internal-users/:id/promote-admin  { password }
 exports.promoteTeamAdmin = async (req, res) => {
   try {
-    const guard = await checkDelegationActor(req);
-    if (guard) return sendGuardError(res, guard);
-
-    const teamAdminId = req.user._id;
-    // Own team only; anything else (other team, the Team Admin) → 404
-    const target = await User.findOne({
-      _id: req.params.id,
-      createdBy: teamAdminId,
-      $or: [{ role: { $in: INTERNAL_ROLES } }, actingAdminFilter()],
-    })
-      .select(
-        "role isActive accountStatus inviteAcceptedAt +inviteTokenHash adminDelegation",
-      )
-      .lean();
-    if (!target) return sendError(res, "Team member not found", 404);
-
-    if (target.adminDelegation?.teamAdminId) {
-      return sendError(res, "This team member is already the Acting Admin", 409);
-    }
-    if (!ADMIN_DELEGATION_ELIGIBLE_ROLES.includes(target.role)) {
-      return sendError(
-        res,
-        "Only Internal Team members can be made Acting Admin",
-        409,
-      );
-    }
-    if (
-      target.isActive === false ||
-      target.accountStatus === "invited" ||
-      isInvitePending(target)
-    ) {
-      return sendError(
-        res,
-        "Only active members who have set their password can be made Acting Admin",
-        409,
-      );
-    }
-    if (await User.exists(actingAdminFilter(teamAdminId))) {
-      return sendError(
-        res,
-        "Your team already has an Acting Admin. Remove them first.",
-        409,
-      );
-    }
-
-    // Atomic: the rule is in the filter (role / status / no delegation yet).
-    // The unique index on adminDelegation.teamAdminId stops a second one racing in.
-    let updated;
-    try {
-      updated = await User.findOneAndUpdate(
-        {
-          _id: target._id,
-          createdBy: teamAdminId,
-          role: target.role,
-          isActive: { $ne: false },
-          accountStatus: { $ne: "invited" },
-          adminDelegation: { $exists: false },
-        },
-        {
-          $set: {
-            role: "OfficeAdmin",
-            adminDelegation: {
-              teamAdminId,
-              previousRole: target.role,
-              grantedBy: req.user._id,
-              grantedAt: new Date(),
-            },
-          },
-          $inc: { internalWebSessionVersion: 1 },
-        },
-        { new: true, runValidators: true },
-      ).select(ACTING_ADMIN_FIELDS);
-    } catch (err) {
-      if (err?.code === 11000) {
-        return sendError(
-          res,
-          "Your team already has an Acting Admin. Remove them first.",
-          409,
-        );
-      }
-      throw err;
-    }
-    if (!updated) return sendError(res, CHANGED_MESSAGE, 409);
-
-    // New role → sign in again on every device (web, mobile, sockets)
-    await endUserSessions([updated._id]);
-    auditDelegation(
+    const result = await promoteActingAdmin({
       req,
-      updated,
-      "Promoted to Acting Team Admin",
-      target.role,
-      "OfficeAdmin",
-    );
+      targetId: req.params.id,
+      resolveTeamAdminId: () => ownTeam(req),
+      actorCheck: onlyOriginalTeamAdmin,
+      fields: ACTING_ADMIN_FIELDS,
+    });
+    if (result.error) return sendGuardError(res, result.error);
 
     return sendSuccess(
       res,
       "Team member is now the Acting Admin",
-      toMemberDetail(updated),
+      toMemberDetail(result.user),
     );
   } catch (err) {
     console.error("promoteTeamAdmin error:", err?.name);
@@ -673,49 +542,19 @@ exports.promoteTeamAdmin = async (req, res) => {
 // POST /api/officeAdmin/internal-users/:id/demote-admin  { password }
 exports.demoteTeamAdmin = async (req, res) => {
   try {
-    const guard = await checkDelegationActor(req);
-    if (guard) return sendGuardError(res, guard);
-
-    const teamAdminId = req.user._id;
-    // Only this team's Acting Admin — never an original Team Admin → 404
-    const target = await User.findOne({
-      _id: req.params.id,
-      ...actingAdminFilter(teamAdminId),
-    })
-      .select("adminDelegation")
-      .lean();
-    if (!target) return sendError(res, "Acting Admin not found", 404);
-
-    const { previousRole, grantedAt } = target.adminDelegation;
-    const updated = await User.findOneAndUpdate(
-      {
-        _id: target._id,
-        ...actingAdminFilter(teamAdminId),
-        "adminDelegation.previousRole": previousRole,
-        "adminDelegation.grantedAt": grantedAt,
-      },
-      {
-        $set: { role: previousRole },
-        $unset: { adminDelegation: 1 },
-        $inc: { internalWebSessionVersion: 1 },
-      },
-      { new: true, runValidators: true },
-    ).select(ACTING_ADMIN_FIELDS);
-    if (!updated) return sendError(res, CHANGED_MESSAGE, 409);
-
-    await endUserSessions([updated._id]);
-    auditDelegation(
+    const result = await demoteActingAdmin({
       req,
-      updated,
-      "Acting Team Admin access removed",
-      "OfficeAdmin",
-      previousRole,
-    );
+      targetId: req.params.id,
+      resolveTeamAdminId: () => ownTeam(req),
+      actorCheck: onlyOriginalTeamAdmin,
+      fields: ACTING_ADMIN_FIELDS,
+    });
+    if (result.error) return sendGuardError(res, result.error);
 
     return sendSuccess(
       res,
       "Acting Admin access removed",
-      toMemberDetail(updated),
+      toMemberDetail(result.user),
     );
   } catch (err) {
     console.error("demoteTeamAdmin error:", err?.name);

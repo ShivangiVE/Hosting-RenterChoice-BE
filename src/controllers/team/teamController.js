@@ -19,7 +19,16 @@ const bcrypt = require("bcryptjs");
 const AuditService = require("../../services/auditService");
 const UserStatusLog = require("../../models/UserStatusLog");
 const endUserSessions = require("../../utils/endUserSessions");
-const { withInvitePending } = require("../../utils/userInvite");
+const {
+  withInvitePending,
+  isInvitePending,
+} = require("../../utils/userInvite");
+const { actingAdminFilter } = require("../../utils/teamAnchor");
+const {
+  promoteActingAdmin,
+  demoteActingAdmin,
+  fail,
+} = require("../../services/adminDelegationService");
 const { INACTIVE_EMAIL_MESSAGE } = require("../../utils/createUserAccount");
 
 // ── Rules ──────────────────────────────────────────────────────────────────
@@ -458,6 +467,19 @@ function loadBrokerageStaff(brokerage) {
     .then((rows) => rows.map((row) => withInvitePending(row)));
 }
 
+// Member row: invite fields never sent; invitePending only when true, so
+// existing rows stay byte-identical
+const toMemberRow = ({ inviteTokenHash, inviteAcceptedAt, ...row }) =>
+  isInvitePending({ inviteTokenHash, inviteAcceptedAt })
+    ? { ...row, invitePending: true }
+    : row;
+
+// Acting Admin under its team: role it returns to + since when (no ids)
+const toActingAdminRow = ({ adminDelegation: d, ...row }) => ({
+  ...row,
+  adminDelegation: { previousRole: d.previousRole, grantedAt: d.grantedAt },
+});
+
 async function loadBrokerageStructure(brokerageId) {
   const brokerage = await Team.findOne({
     _id: brokerageId,
@@ -468,11 +490,12 @@ async function loadBrokerageStructure(brokerageId) {
     .lean();
   if (!brokerage) return null;
 
-  const [expansions, staff] = await Promise.all([
-    Team.find({
-      teamType: "expansion",
-      parentBrokerage: brokerage._id,
-    })
+  const expansionFilter = {
+    teamType: "expansion",
+    parentBrokerage: brokerage._id,
+  };
+  const [expansions, staff, storedAdmins] = await Promise.all([
+    Team.find(expansionFilter)
       .select("businessLegalName companyCity status admin createdAt")
       .populate(
         "admin",
@@ -481,24 +504,48 @@ async function loadBrokerageStructure(brokerageId) {
       .sort({ businessLegalName: 1 })
       .lean(),
     loadBrokerageStaff(brokerage),
+    // Stored Team.admin ids (not the populated docs): an Acting Admin still
+    // shows when the original Team Admin account was deleted
+    Team.find(expansionFilter).select("admin").lean(),
   ]);
 
   const teamIds = expansions.map((t) => t._id);
   const adminIds = expansions.map((t) => t.admin?._id).filter(Boolean);
+  const storedAdminIds = storedAdmins.map((t) => t.admin).filter(Boolean);
 
-  const members = await User.find({
-    role: { $in: OFFICE_MEMBER_ROLES },
-    $or: [
-      { team: { $in: teamIds } },
-      {
-        createdBy: { $in: adminIds },
-        $or: [{ team: null }, { team: { $exists: false } }],
-      },
-    ],
-  })
-    .select("preferredName email role isActive isLPM createdBy")
-    .sort({ preferredName: 1 })
-    .lean();
+  const [members, actingAdmins] = await Promise.all([
+    User.find({
+      role: { $in: OFFICE_MEMBER_ROLES },
+      $or: [
+        { team: { $in: teamIds } },
+        {
+          createdBy: { $in: adminIds },
+          $or: [{ team: null }, { team: { $exists: false } }],
+        },
+      ],
+    })
+      .select(
+        "preferredName email role isActive isLPM createdBy inviteAcceptedAt +inviteTokenHash",
+      )
+      .sort({ preferredName: 1 })
+      .lean()
+      .then((rows) => rows.map(toMemberRow)),
+    storedAdminIds.length
+      ? User.find(actingAdminFilter({ $in: storedAdminIds }))
+          .select("preferredName email role isActive isLPM adminDelegation")
+          .lean()
+      : [],
+  ]);
+
+  const actingByTeam = new Map();
+  storedAdmins.forEach((t) => {
+    const acting = t.admin
+      ? actingAdmins.find(
+          (u) => String(u.adminDelegation.teamAdminId) === String(t.admin),
+        )
+      : null;
+    if (acting) actingByTeam.set(String(t._id), toActingAdminRow(acting));
+  });
 
   const teamIdByAdmin = new Map(
     expansions
@@ -521,6 +568,10 @@ async function loadBrokerageStructure(brokerageId) {
       // invitePending added; the invite fields themselves are not sent
       admin: t.admin ? withInvitePending(t.admin) : t.admin,
       members: membersByTeam.get(String(t._id)) || [],
+      // Additive: only on teams that have an Acting Admin
+      ...(actingByTeam.has(String(t._id)) && {
+        actingAdmin: actingByTeam.get(String(t._id)),
+      }),
     })),
   };
 }
@@ -534,7 +585,10 @@ exports.getBrokerageStructure = async (req, res) => {
   try {
     const structure = await loadBrokerageStructure(id);
     if (!structure) return sendError(res, "Brokerage not found", 404);
-    return sendSuccess(res, "Brokerage structure fetched", structure);
+    return sendSuccess(res, "Brokerage structure fetched", {
+      ...structure,
+      canManageAdminAccess: !req.isImpersonated,
+    });
   } catch (err) {
     console.error("getBrokerageStructure failed:", err);
     return sendError(res, "Failed to load brokerage teams", 500);
@@ -548,10 +602,109 @@ exports.getMyBrokerageStructure = async (req, res) => {
 
     const structure = await loadBrokerageStructure(brokerage._id);
     if (!structure) return sendError(res, NOT_LINKED_MESSAGE, 404);
-    return sendSuccess(res, "Brokerage structure fetched", structure);
+    return sendSuccess(res, "Brokerage structure fetched", {
+      ...structure,
+      canManageAdminAccess: !req.isImpersonated,
+    });
   } catch (err) {
     console.error("getMyBrokerageStructure failed:", err);
     return sendError(res, "Failed to load your teams", 500);
+  }
+};
+
+// ── Acting Team Admin from Office Locations / Team Management ─────────────
+// Master Admin → any team; Brokerage Admin → teams under its own brokerage
+// (editScopeFilter, otherwise 404). The rules themselves live in
+// services/adminDelegationService (shared with My Team).
+// teamAdminId = the team's original Team Admin, never the performer.
+const ACTING_ADMIN_ROW_FIELDS =
+  "preferredName email role isActive isLPM adminDelegation";
+
+const TEAM_NOT_FOUND = "Team not found";
+
+const checkTeamId = async (req) =>
+  mongoose.isValidObjectId(req.params.id)
+    ? null
+    : { status: 400, message: "Invalid team id" };
+
+async function findScopedTeam(req) {
+  const scope = await editScopeFilter(req.user, req.params.id);
+  if (!scope) return null;
+  return Team.findOne({ ...scope, teamType: "expansion" })
+    .select("admin status")
+    .lean();
+}
+
+// Body userId must be a string id — never an object (no operator injection)
+const bodyUserId = (req) =>
+  typeof req.body?.userId === "string" ? req.body.userId : "";
+
+const sendDelegationError = (res, e) =>
+  sendError(res, e.message, e.status, e.code && { code: e.code });
+
+// POST /api/teams/:id/acting-admin  { userId, password }
+exports.promoteTeamActingAdmin = async (req, res) => {
+  try {
+    const result = await promoteActingAdmin({
+      req,
+      targetId: bodyUserId(req),
+      actorCheck: checkTeamId,
+      fields: ACTING_ADMIN_ROW_FIELDS,
+      alreadyHasMessage:
+        "This team already has an Acting Admin. Remove them first.",
+      resolveTeamAdminId: async () => {
+        const team = await findScopedTeam(req);
+        if (!team) return fail(404, TEAM_NOT_FOUND);
+        if (team.status !== "Active") {
+          return fail(409, "This team is deactivated");
+        }
+        // Must be an original Team Admin (a deactivated account is fine)
+        const hasTeamAdmin =
+          team.admin &&
+          (await User.exists({
+            _id: team.admin,
+            role: "OfficeAdmin",
+            "adminDelegation.teamAdminId": { $exists: false },
+          }));
+        if (!hasTeamAdmin) return fail(409, "This team has no Team Admin");
+        return { teamAdminId: team.admin };
+      },
+    });
+    if (result.error) return sendDelegationError(res, result.error);
+
+    return sendSuccess(res, "Team member is now the Acting Admin", {
+      actingAdmin: toActingAdminRow(result.user.toObject()),
+    });
+  } catch (err) {
+    console.error("promoteTeamActingAdmin error:", err?.name);
+    return sendError(res, "Failed to promote team member", 500);
+  }
+};
+
+// POST /api/teams/:id/acting-admin/remove  { userId, password }
+// Works whoever granted it, and even if Team.admin was deleted / deactivated:
+// only the scoped team and a matching Acting Admin are required.
+exports.removeTeamActingAdmin = async (req, res) => {
+  try {
+    const result = await demoteActingAdmin({
+      req,
+      targetId: bodyUserId(req),
+      actorCheck: checkTeamId,
+      fields: ACTING_ADMIN_ROW_FIELDS,
+      resolveTeamAdminId: async () => {
+        const team = await findScopedTeam(req);
+        if (!team) return fail(404, TEAM_NOT_FOUND);
+        return { teamAdminId: team.admin || null };
+      },
+    });
+    if (result.error) return sendDelegationError(res, result.error);
+
+    return sendSuccess(res, "Acting Admin access removed", {
+      actingAdmin: null,
+    });
+  } catch (err) {
+    console.error("removeTeamActingAdmin error:", err?.name);
+    return sendError(res, "Failed to remove Acting Admin", 500);
   }
 };
 
