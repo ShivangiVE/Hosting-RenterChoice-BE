@@ -25,6 +25,9 @@ const {
 } = require("../../utils/forceReset/sessionCheck");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const Company = require("../../models/ContactCards/Company");
+const {
+  catchUpVendorAssignmentsSafe,
+} = require("../../services/vendorAssignmentCatchUp");
 
 const INVITE_INVALID_MSG =
   "This invitation link is invalid or has already been used. Please ask your property manager to resend it.";
@@ -398,6 +401,9 @@ exports.register = async (req, res, next) => {
     } finally {
       await session.endSession();
     }
+
+    // A new vendor joins their company's assignments still awaiting acceptance
+    if (role === "Vendor") catchUpVendorAssignmentsSafe([user._id]);
 
     const token = generateToken({
       user,
