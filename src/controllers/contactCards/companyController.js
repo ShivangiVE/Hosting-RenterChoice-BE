@@ -98,8 +98,9 @@ exports.createCompany = async (req, res) => {
     return sendSuccess(res, "Company created successfully", { company }, 201);
   } catch (err) {
     if (err.code === 11000) {
-      const field = Object.keys(err.keyPattern || err.keyValue || {})[0];
-      if (field === "companyNameNormalized") {
+      // Name index, alone or as part of a compound index (e.g. team + name)
+      const keys = err.keyPattern || err.keyValue || {};
+      if (Object.prototype.hasOwnProperty.call(keys, "companyNameNormalized")) {
         return sendError(
           res,
           "A company with this name already exists. Please contact your administrator.",
@@ -107,7 +108,10 @@ exports.createCompany = async (req, res) => {
         );
       }
       // Another unique index (e.g. account number): field name only, no values
-      console.error("createCompany duplicate key on field:", field || "unknown");
+      console.error(
+        "createCompany duplicate key on field:",
+        Object.keys(keys).join(",") || "unknown",
+      );
       return sendError(
         res,
         "Something went wrong while creating the company. Please try again.",

@@ -4,6 +4,7 @@ const NoteCategory = require("../../models/Notes&Documents/NoteCategory");
 const Building = require("../../models/Building");
 const Portfolio = require("../../models/Portfolio");
 const { sendSuccess, sendError } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const WorkOrder = require("../../models/WorkOrder");
 const { getVendorEntityConfig } = require("../../utils/vendorEntityRegistry");
 const {
@@ -399,8 +400,9 @@ exports.getNotes = async (req, res) => {
     }
 
     // Global search
-    if (search && search.trim() !== "") {
-      const regex = new RegExp(search, "i");
+    // Non-strings count as empty; input is matched literally (escaped)
+    if (typeof search === "string" && search.trim() !== "") {
+      const regex = new RegExp(escapeRegex(search), "i");
       filter.$or = [{ subject: regex }, { description: regex }];
     }
 
