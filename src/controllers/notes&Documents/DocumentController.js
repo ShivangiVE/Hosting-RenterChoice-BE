@@ -4,6 +4,7 @@ const Document = require("../../models/Notes&Documents/Document");
 const NoteCategory = require("../../models/Notes&Documents/NoteCategory");
 const Portfolio = require("../../models/Portfolio");
 const { sendSuccess, sendError } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const fs = require("fs");
 const path = require("path");
 const {
@@ -621,8 +622,9 @@ exports.getDocuments = async (req, res) => {
     }
 
     // Global search
-    if (search && search.trim() !== "") {
-      const regex = new RegExp(search, "i");
+    // Non-strings count as empty; input is matched literally (escaped)
+    if (typeof search === "string" && search.trim() !== "") {
+      const regex = new RegExp(escapeRegex(search), "i");
       filter.$or = [
         { fileName: regex },
         { description: regex },
@@ -1247,7 +1249,6 @@ exports.downloadDocument = async (req, res) => {
 // ========================= Owner Portal =========================
 const OWNER_DOC_FIELDS =
   "fileName description fileType mimeType fileSize category building portfolio createdAt publishedToOwnerAt";
-const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const buildingLabel = (b) =>
   [
     b.formData?.address || b.buildingAbbreviation || "Address not set",

@@ -1,12 +1,20 @@
 const Portfolio = require("../../models/Portfolio");
 const User = require("../../models/User");
 const { sendSuccess, sendError } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const supportContactService = require("../../services/supportContactService");
 const AuditService = require("../../services/auditService");
 const profileService = require("../../services/profileService");
 const Building = require("../../models/Building");
 const Company = require("../../models/ContactCards/Company");
-const { getCompanyScopeFilter } = require("../../utils/contactCardScope");
+const {
+  getCompanyScopeFilter,
+  getOwnerScope,
+} = require("../../utils/contactCardScope");
+const { EMAIL_RE } = require("../../utils/createUserAccount");
+
+// Owner picker: non-Admin callers get at most this many rows
+const OWNER_SEARCH_LIMIT = 50;
 const {
   notifyOwnerLinkedPortfolio,
 } = require("../../services/portfolioNotificationService");
@@ -38,8 +46,9 @@ exports.getOwners = async (req, res) => {
     const query = { role: "Owner" };
 
     // If search provided, match against firstName, lastName, or email
-    if (search && search.trim()) {
-      const searchRegex = new RegExp(search.trim(), "i");
+    // Non-strings count as empty; input is matched literally (escaped)
+    if (typeof search === "string" && search.trim()) {
+      const searchRegex = new RegExp(escapeRegex(search.trim()), "i");
       query.$or = [
         { firstName: searchRegex },
         { lastName: searchRegex },
@@ -47,9 +56,31 @@ exports.getOwners = async (req, res) => {
       ];
     }
 
-    const owners = await User.find(query).select(
-      "_id preferredName firstName lastName email attachedTo",
-    );
+    const fields = "_id preferredName firstName lastName email attachedTo";
+
+    // Admin → null: unchanged (all owners, no limit)
+    const scope = await getOwnerScope(req.user);
+    if (!scope) {
+      const owners = await User.find(query).select(fields);
+      return sendSuccess(res, "Owners fetched successfully", { owners });
+    }
+
+    // Team / brokerage owners, plus one exception: a complete, valid email
+    // typed in full finds that owner in any team. Exact match on the stored
+    // (trimmed, lowercased) email, never a regex or prefix, so an existing
+    // owner can still be attached.
+    const term = typeof search === "string" ? search.trim().toLowerCase() : "";
+    const reach = [
+      { _id: { $in: scope.ownerIds } },
+      ...(EMAIL_RE.test(term) ? [{ email: term }] : []),
+    ];
+    const scoped = query.$or
+      ? { role: "Owner", $and: [{ $or: query.$or }, { $or: reach }] }
+      : { role: "Owner", $or: reach };
+
+    const owners = await User.find(scoped)
+      .select(fields)
+      .limit(OWNER_SEARCH_LIMIT);
 
     return sendSuccess(res, "Owners fetched successfully", { owners });
   } catch (err) {

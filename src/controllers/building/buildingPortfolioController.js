@@ -28,6 +28,7 @@ const notifyAttachedOwners = (portfolioId, ownerIds) => {
   );
 };
 const { sendSuccess, sendError } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const { buildOpenWorkOrderMatch } = require("../workOrder/workOrderQueryBuilder");
 const {
   isBuildingInScope,
@@ -618,18 +619,24 @@ exports.getAllBuildings = async (req, res) => {
       query["formData.unitType"] = unitTypeFilter;
     }
 
-    if (buildingFilter && buildingFilter !== "All") {
+    // Non-strings count as empty; input is matched literally (escaped)
+    if (
+      typeof buildingFilter === "string" &&
+      buildingFilter &&
+      buildingFilter !== "All"
+    ) {
+      const buildingPattern = escapeRegex(buildingFilter);
       andConditions.push({
         $or: [
           {
             "formData.address": {
-              $regex: buildingFilter,
+              $regex: buildingPattern,
               $options: "i",
             },
           },
           {
             buildingAbbreviation: {
-              $regex: buildingFilter,
+              $regex: buildingPattern,
               $options: "i",
             },
           },
@@ -637,24 +644,25 @@ exports.getAllBuildings = async (req, res) => {
       });
     }
 
-    if (search) {
+    if (typeof search === "string" && search) {
+      const searchPattern = escapeRegex(search);
       andConditions.push({
         $or: [
           {
             "formData.fullAddress": {
-              $regex: search,
+              $regex: searchPattern,
               $options: "i",
             },
           },
           {
             "formData.address": {
-              $regex: search,
+              $regex: searchPattern,
               $options: "i",
             },
           },
           {
             buildingAbbreviation: {
-              $regex: search,
+              $regex: searchPattern,
               $options: "i",
             },
           },
@@ -1521,10 +1529,12 @@ exports.getAllPortfolios = async (req, res) => {
     }
 
     // Search functionality
-    if (search) {
+    // Non-strings count as empty; input is matched literally (escaped)
+    if (typeof search === "string" && search) {
+      const searchPattern = escapeRegex(search);
       query.$or = [
-        { portfolioName: { $regex: search, $options: "i" } },
-        { portfolioAbbreviation: { $regex: search, $options: "i" } },
+        { portfolioName: { $regex: searchPattern, $options: "i" } },
+        { portfolioAbbreviation: { $regex: searchPattern, $options: "i" } },
       ];
     }
 
@@ -1534,8 +1544,11 @@ exports.getAllPortfolios = async (req, res) => {
     }
 
     // Filter by repair type
-    if (repairType && repairType !== "All") {
-      query["formData.repairType"] = { $regex: repairType, $options: "i" };
+    if (typeof repairType === "string" && repairType && repairType !== "All") {
+      query["formData.repairType"] = {
+        $regex: escapeRegex(repairType),
+        $options: "i",
+      };
     }
 
     // Fetch ALL portfolios that match the initial query (without pagination)

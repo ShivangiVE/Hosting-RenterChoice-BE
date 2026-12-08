@@ -4,6 +4,11 @@ const Contact = require("../models/ContactCards/Contact");
 const Portfolio = require("../models/Portfolio");
 const Building = require("../models/Building");
 const resolveTeamUserIds = require("./resolveTeamUserIds");
+const { BROKERAGE_ROLES } = require("../constants/roles");
+const {
+  resolveBrokerageId,
+  brokerageUserIds,
+} = require("./invoiceBrokerageScope");
 
 /**
  * Team scope for the Contacts module (contacts + companies).
@@ -14,12 +19,8 @@ const resolveTeamUserIds = require("./resolveTeamUserIds");
  *               owner of a portfolio the team created / has buildings on
  *   companies → created by a team member
  */
-const getContactCardScope = async (user) => {
-  if (user?.role === "Admin") return null;
-
-  let teamIds = await resolveTeamUserIds(user);
-  if (!teamIds || teamIds.length === 0) teamIds = [user._id];
-
+// Owner users of the portfolios the given users created / have buildings on
+const ownersOfTeamPortfolios = async (teamIds) => {
   const [ownPortfolioIds, buildingPortfolioIds] = await Promise.all([
     Portfolio.distinct("_id", { createdBy: { $in: teamIds } }),
     Building.distinct("portfolio", { createdBy: { $in: teamIds } }),
@@ -33,11 +34,20 @@ const getContactCardScope = async (user) => {
     ).values(),
   ];
 
-  const ownerUserIds = portfolioIds.length
+  return portfolioIds.length
     ? (
         await Portfolio.distinct("owners", { _id: { $in: portfolioIds } })
       ).filter(Boolean)
     : [];
+};
+
+const getContactCardScope = async (user) => {
+  if (user?.role === "Admin") return null;
+
+  let teamIds = await resolveTeamUserIds(user);
+  if (!teamIds || teamIds.length === 0) teamIds = [user._id];
+
+  const ownerUserIds = await ownersOfTeamPortfolios(teamIds);
 
   return {
     contactFilter: {
@@ -99,8 +109,45 @@ const findAssignableCompany = async (user, id) => {
     .lean();
 };
 
+/**
+ * Owner users the caller may look up (owner picker, GET /externalUsers/owners).
+ * Admin → null (no filter).
+ * Brokerage roles → the whole brokerage (every team under it, incl. teams
+ *   created by Master Admin) via the brokerage-wide scope; an unresolved
+ *   brokerage fails closed (no owners). resolveTeamUserIds is not used for
+ *   them: it misses Master-created teams.
+ * Everyone else → their team (resolveTeamUserIds: the primary, additional
+ *   Team Admins and Acting Admins all get the same ids).
+ * Owners = owners of the team's portfolios + Owner users of contacts the
+ * team created (so a newly created owner is found straight away).
+ * → { ownerIds } or null
+ */
+const getOwnerScope = async (user) => {
+  if (user?.role === "Admin") return null;
+
+  let teamIds;
+  if (BROKERAGE_ROLES.includes(user?.role)) {
+    const brokerageId = await resolveBrokerageId(user);
+    teamIds = brokerageId ? await brokerageUserIds(brokerageId) : [];
+  } else {
+    teamIds = await resolveTeamUserIds(user);
+    if (!teamIds || teamIds.length === 0) teamIds = [user._id];
+  }
+  if (teamIds.length === 0) return { ownerIds: [] };
+
+  const [portfolioOwnerIds, contactOwnerIds] = await Promise.all([
+    ownersOfTeamPortfolios(teamIds),
+    Contact.distinct("user", {
+      createdBy: { $in: teamIds },
+      user: { $ne: null },
+    }),
+  ]);
+  return { ownerIds: [...portfolioOwnerIds, ...contactOwnerIds] };
+};
+
 module.exports = {
   getContactCardScope,
+  getOwnerScope,
   findCompanyInScope,
   findContactInScope,
   getCompanyScopeFilter,
