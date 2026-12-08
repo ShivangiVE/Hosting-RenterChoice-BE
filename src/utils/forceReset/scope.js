@@ -200,8 +200,10 @@ async function resolveActorOrg(actor) {
         : null;
   if (!teamType) return null;
 
-  // Acting Team Admin → the original Team Admin's team (never their own)
-  if (teamType === "expansion") {
+  // Acting Team Admin → the original Team Admin's team (never their own).
+  // An additional Team Admin has their own `team`, so it still resolves when
+  // the primary Team Admin's account was deleted.
+  if (teamType === "expansion" && !actor.team) {
     const anchorId = await getTeamAnchorId(actor);
     if (anchorId && String(anchorId) !== String(actor._id)) {
       actor = await User.findById(anchorId).select("_id team").lean();

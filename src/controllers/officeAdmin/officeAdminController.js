@@ -511,7 +511,9 @@ const onlyOriginalTeamAdmin = async (req) =>
     ? { status: 403, message: "Only the Team Admin can change admin access" }
     : null;
 
-const ownTeam = async (req) => ({ teamAdminId: req.user._id });
+// The primary Team Admin's team: own id for the primary, teamAdminOf for an
+// additional Team Admin (same access; Acting Admins are refused above)
+const ownTeam = async (req) => ({ teamAdminId: await getTeamAnchorId(req.user) });
 
 const sendGuardError = (res, guard) =>
   sendError(res, guard.message, guard.status, guard.code && { code: guard.code });

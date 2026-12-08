@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const User = require("../../models/User");
+const { additionalAdminFilter } = require("../../utils/teamAnchor");
 const Team = require("../../models/Team");
 const AuditService = require("../../services/auditService");
 const { sendSuccess, sendError } = require("../../utils/response");
@@ -18,8 +19,13 @@ const { buildTeamUserProfileHandlers } = require("../../utils/teamUserProfile");
 
 const INTERNAL_ROLES = ["OfficeAdmin", ...TEAM_ROLES];
 const IMPERSONATABLE_ROLES = ["OfficeAdmin", "BrokerageAdmin"];
-// Acting Admins (temporary Team Admin cover) are team members, not Team Admins
-const NOT_ACTING_ADMIN = { "adminDelegation.teamAdminId": { $exists: false } };
+// Acting Admins (temporary Team Admin cover) are team members, not Team Admins.
+// Additional Team Admins belong to their primary's team: listed under it
+// (Login As), never as a separate team in admin pickers, role fixed.
+const NOT_ACTING_ADMIN = {
+  "adminDelegation.teamAdminId": { $exists: false },
+  teamAdminOf: { $exists: false },
+};
 
 exports.createBrokerageAdmin = async (req, res) => {
   try {
@@ -200,7 +206,7 @@ const toTarget = (u) =>
 exports.getLoginAsTargets = async (req, res) => {
   try {
     const adminFields = "preferredName email role isActive";
-    const [franchises, expansions] = await Promise.all([
+    const [franchises, expansions, additionalAdmins] = await Promise.all([
       Team.find({ teamType: "franchise", status: "Active" })
         .select("businessLegalName uniqueIdNumber companyCity admin")
         .populate("admin", adminFields)
@@ -213,7 +219,19 @@ exports.getLoginAsTargets = async (req, res) => {
         .populate("admin", adminFields)
         .sort({ businessLegalName: 1 })
         .lean(),
+      // Additional Team Admins, grouped by their own `team` (still listed
+      // when the primary Team Admin's account was deleted)
+      User.find(additionalAdminFilter())
+        .select(`${adminFields} team`)
+        .sort({ preferredName: 1 })
+        .lean(),
     ]);
+
+    const coAdminsByTeam = new Map();
+    additionalAdmins.forEach((u) => {
+      const k = String(u.team);
+      coAdminsByTeam.set(k, [...(coAdminsByTeam.get(k) || []), toTarget(u)]);
+    });
 
     const teamsByBrokerage = new Map(
       franchises.map((f) => [String(f._id), []]),
@@ -226,11 +244,20 @@ exports.getLoginAsTargets = async (req, res) => {
         uniqueIdNumber: t.uniqueIdNumber || "",
         city: t.companyCity || "",
         admin: toTarget(t.admin),
+        // Additive: only on teams with additional Team Admins
+        ...(coAdminsByTeam.has(String(t._id)) && {
+          coAdmins: coAdminsByTeam.get(String(t._id)),
+        }),
       };
       const list = teamsByBrokerage.get(String(t.parentBrokerage));
       if (list) list.push(team);
-      else if (team.admin)
-        orphanTeamAdmins.push({ ...team.admin, teamName: team.name });
+      else {
+        if (team.admin)
+          orphanTeamAdmins.push({ ...team.admin, teamName: team.name });
+        (team.coAdmins || []).forEach((a) =>
+          orphanTeamAdmins.push({ ...a, teamName: team.name }),
+        );
+      }
     });
 
     const brokerages = franchises.map((f) => ({
@@ -255,9 +282,16 @@ exports.getLoginAsTargets = async (req, res) => {
       .sort({ preferredName: 1 })
       .lean();
 
+    // Additional Team Admins of a team that isn't active → "others", like
+    // the Team Admin of that team
+    const activeTeamIds = new Set(expansions.map((t) => String(t._id)));
+    const otherCoAdmins = additionalAdmins
+      .filter((u) => !activeTeamIds.has(String(u.team)))
+      .map(toTarget);
+
     return sendSuccess(res, "Login-as targets fetched", {
       brokerages,
-      others: [...orphanTeamAdmins, ...unlinked.map(toTarget)],
+      others: [...orphanTeamAdmins, ...unlinked.map(toTarget), ...otherCoAdmins],
     });
   } catch (err) {
     console.error("getLoginAsTargets failed:", err);
@@ -360,7 +394,17 @@ exports.updateUserRole = async (req, res) => {
     ).select("-password");
 
     if (!user) {
-      if (await User.exists({ _id: req.params.id })) {
+      const other = await User.findById(req.params.id)
+        .select("teamAdminOf")
+        .lean();
+      if (other?.teamAdminOf) {
+        return sendError(
+          res,
+          "This user is a Team Admin of a team with several admins. Their role can't be changed.",
+          409,
+        );
+      }
+      if (other) {
         return sendError(
           res,
           "This user is an Acting Admin. Remove their admin access in My Team first.",
