@@ -1415,7 +1415,7 @@ exports.updateWorkOrder = withUploadCleanup(async (req, res) => {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
         return sendError(
           res,
-          "Only Admin or Office Admin can reassign the vendor company",
+          "Only Admin or Team Admin can reassign the vendor company",
           403,
         );
       }
@@ -3161,7 +3161,7 @@ exports.reassignWorkOrder = async (req, res) => {
     if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
       return sendError(
         res,
-        "Only Admin or Office Admin can reassign work orders",
+        "Only Admin or Team Admin can reassign work orders",
         403,
       );
     }
@@ -5012,7 +5012,7 @@ exports.updateServiceAgreement = withUploadCleanup(async (req, res) => {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
         return sendError(
           res,
-          "Only Admin or Office Admin can reassign the vendor company",
+          "Only Admin or Team Admin can reassign the vendor company",
           403,
         );
       }
@@ -5284,7 +5284,7 @@ exports.reassignServiceAgreement = async (req, res) => {
     if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
       return sendError(
         res,
-        "Only Admin or Office Admin can reassign service agreements",
+        "Only Admin or Team Admin can reassign service agreements",
         403,
       );
     }

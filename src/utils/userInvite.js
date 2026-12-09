@@ -3,20 +3,8 @@ const Team = require("../models/Team");
 const { createInviteToken } = require("./inviteToken");
 const { sendTeamAdminInviteEmail } = require("../services/emailService");
 
-// Shown in the invite email and on the set-password page
-const ROLE_LABELS = {
-  BrokerageAdmin: "Brokerage Admin",
-  OfficeAdmin: "Team Admin",
-  BrokerageAccounts: "Brokerage Accounts",
-  BrokerageUser: "Brokerage User",
-  AccountsTeam: "Accounts Team",
-  RepairsTeam: "Repairs Team",
-  LeaseTeam: "Lease Team",
-  MarketingTeam: "Marketing Team",
-  LandlordsTeam: "Landlords Team",
-  InspectionClerk: "Inspection Clerk",
-  InternalTeam: "Internal Team",
-};
+// Shown in the invite email and on the set-password page (shared map)
+const { ROLE_LABELS } = require("../constants/roles");
 
 // Fields a resend needs (inviteTokenHash is select:false on the schema)
 const INVITE_SELECT =

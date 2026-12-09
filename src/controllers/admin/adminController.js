@@ -6,7 +6,7 @@ const AuditService = require("../../services/auditService");
 const { sendSuccess, sendError } = require("../../utils/response");
 const generateToken = require("../../utils/generateToken");
 const { toggleUserStatus } = require("../../utils/toggleUserStatus");
-const { TEAM_ROLES, BROKERAGE_ROLES } = require("../../constants/roles");
+const { TEAM_ROLES, BROKERAGE_ROLES, roleLabel } = require("../../constants/roles");
 const UserStatusLog = require("../../models/UserStatusLog");
 const {
   createUserAccount,
@@ -74,13 +74,13 @@ exports.createOfficeAdmin = async (req, res) => {
 
     return sendSuccess(
       res,
-      "Office admin created successfully",
+      "Team Admin created successfully",
       toCreatedUser(user),
       201,
     );
   } catch (err) {
     console.error("createOfficeAdmin error:", err);
-    return sendError(res, "Failed to create office admin", 500);
+    return sendError(res, "Failed to create Team Admin", 500);
   }
 };
 
@@ -147,11 +147,11 @@ exports.getOfficeAdmins = async (req, res) => {
         ),
       );
 
-    return sendSuccess(res, "Office admins retrieved successfully", {
+    return sendSuccess(res, "Team Admins retrieved successfully", {
       officeAdmins,
     });
   } catch (err) {
-    return sendError(res, "Failed to fetch office admins", 500);
+    return sendError(res, "Failed to fetch Team Admins", 500);
   }
 };
 
@@ -332,7 +332,7 @@ exports.impersonateOfficeAdmin = async (req, res) => {
       action: "IMPERSONATE",
       entityId: targetUser._id,
       userId: req.user?._id,
-      description: `Master Admin logged in as ${targetUser.role} ${targetUser.email}`,
+      description: `Master Admin logged in as ${roleLabel(targetUser.role)} ${targetUser.email}`,
     }).catch((e) => console.error("Impersonation audit log failed:", e));
 
     return sendSuccess(res, "Impersonation successful", {
