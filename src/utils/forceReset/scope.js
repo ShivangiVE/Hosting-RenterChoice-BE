@@ -1,10 +1,12 @@
 const mongoose = require("mongoose");
 const User = require("../../models/User");
 const Team = require("../../models/Team");
+const { getTeamAnchorId } = require("../teamAnchor");
 const {
   ALL_ROLES,
   INTERNAL_ROLES,
   FORCE_RESET_TARGET_ROLES,
+  roleLabel,
 } = require("../../constants/roles");
 
 const MASTER_ADMIN_ROLE = "Admin";
@@ -199,6 +201,17 @@ async function resolveActorOrg(actor) {
         : null;
   if (!teamType) return null;
 
+  // Acting Team Admin → the original Team Admin's team (never their own).
+  // An additional Team Admin has their own `team`, so it still resolves when
+  // the primary Team Admin's account was deleted.
+  if (teamType === "expansion" && !actor.team) {
+    const anchorId = await getTeamAnchorId(actor);
+    if (anchorId && String(anchorId) !== String(actor._id)) {
+      actor = await User.findById(anchorId).select("_id team").lean();
+      if (!actor) return null;
+    }
+  }
+
   let team = null;
   if (actor.team && mongoose.isValidObjectId(actor.team)) {
     team = await Team.findOne({ _id: actor.team, teamType })
@@ -238,7 +251,7 @@ async function resolveScopedForceResetScope(body, actor, org) {
   const notAllowed = roleList.filter((r) => !targetRoles.includes(r));
   if (notAllowed.length) {
     return scopeError(
-      `You can't reset these roles: ${notAllowed.join(", ")}. Allowed: ${targetRoles.join(", ")}`,
+      `You can't reset these roles: ${notAllowed.map(roleLabel).join(", ")}. Allowed: ${targetRoles.map(roleLabel).join(", ")}`,
     );
   }
 

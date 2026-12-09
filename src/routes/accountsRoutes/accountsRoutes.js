@@ -1,6 +1,17 @@
 const express = require("express");
 const { protect, authorize } = require("../../middleware/authMiddleware");
-const { ACCOUNTS_ROLES } = require("../../constants/roles");
+const {
+  ACCOUNTS_ROLES,
+  BILL_CREATE_ROLES,
+} = require("../../constants/roles");
+const upload = require("../../middleware/repairUpload");
+const { createUserLimiter } = require("../../middleware/userRateLimiter");
+const {
+  getEligibleBillWorkOrders,
+  createBill,
+  updateBill,
+  listBills,
+} = require("../../controllers/Accounts/billController");
 const {
   getInternalTeamMoneyOut,
 } = require("../../controllers/Accounts/InternalTeam/internalMoneyOutController");
@@ -45,6 +56,50 @@ router.get(
   protect,
   authorize(...ACCOUNTS_ROLES),
   getInvoiceFileUrl,
+);
+
+// ================= Bills — staff-created (Company Ledger → Add Bill) =================
+// Per user: plenty for normal use, stops scripted bursts
+const billCreateLimiter = createUserLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: "Too many bills created in a short time. Please wait a moment.",
+});
+
+router.get(
+  "/bills/eligible-work-orders",
+  protect,
+  authorize(...BILL_CREATE_ROLES),
+  getEligibleBillWorkOrders,
+);
+
+// Same upload rules as vendor invoices: JPG / PNG / PDF, 10 MB, up to 5 files
+router.post(
+  "/bills",
+  protect,
+  authorize(...BILL_CREATE_ROLES),
+  billCreateLimiter,
+  upload.invoiceUpload.array("files", 5),
+  createBill,
+);
+
+const billUpdateLimiter = createUserLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: "Too many bill changes in a short time. Please wait a moment.",
+});
+
+// Company Ledger: the company's staff-created bills
+router.get("/bills", protect, authorize(...ACCOUNTS_ROLES), listBills);
+
+// Edit a staff bill: same upload rules as create
+router.patch(
+  "/bills/:id",
+  protect,
+  authorize(...BILL_CREATE_ROLES),
+  billUpdateLimiter,
+  upload.invoiceUpload.array("files", 5),
+  updateBill,
 );
 
 // ========================= Summary =========================

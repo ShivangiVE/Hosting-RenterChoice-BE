@@ -1,6 +1,15 @@
 const mongoose = require("mongoose");
 const { TEAM_ROLES } = require("../../constants/roles");
 const User = require("../../models/User");
+const {
+  promoteActingAdmin,
+  demoteActingAdmin,
+} = require("../../services/adminDelegationService");
+const {
+  getTeamAnchorId,
+  isActingAdmin,
+  actingAdminFilter,
+} = require("../../utils/teamAnchor");
 const { sendSuccess, sendError } = require("../../utils/response");
 const { toggleUserStatus } = require("../../utils/toggleUserStatus");
 const {
@@ -33,6 +42,19 @@ const STATUS_FILTERS = {
   inactive: { isActive: false },
 };
 
+// Acting Admin info sent to the client: role it returns to + since when (no ids).
+// Undefined for everyone else, so their rows/detail stay byte-identical.
+const publicDelegation = (d) =>
+  d?.teamAdminId
+    ? { previousRole: d.previousRole, grantedAt: d.grantedAt }
+    : undefined;
+
+const withPublicDelegation = (row) => {
+  const { adminDelegation, ...rest } = row;
+  const pub = publicDelegation(adminDelegation);
+  return pub ? { ...rest, adminDelegation: pub } : rest;
+};
+
 // Escape user input before building a RegExp (prevents ReDoS / regex injection).
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -49,7 +71,9 @@ const getTeamScope = async (user) => {
     return { createdBy: { $in: myOfficeAdmins.map((a) => a._id) } };
   }
 
-  if (user.role === "OfficeAdmin") return { createdBy: user._id };
+  // Acting Admin → the original Team Admin's team
+  if (user.role === "OfficeAdmin")
+    return { createdBy: await getTeamAnchorId(user) };
 
   if (INTERNAL_ROLES.includes(user.role)) {
     const self = await User.findById(user._id).select("createdBy").lean();
@@ -71,9 +95,11 @@ exports.createInternalUser = async (req, res) => {
     if (lpm.error) return sendError(res, lpm.error, 400);
 
     // Invite flow: body.password is ignored; the user sets their own
+    // Acting Admin → new members belong to the original Team Admin's team
+    const createdBy = await getTeamAnchorId(req.user);
     const { user, inviteToken, error, status, code } = await createUserAccount(
       req.body,
-      { role, createdBy: req.user._id, invite: true },
+      { role, createdBy, invite: true },
     );
     if (error) return sendError(res, error, status, code && { code });
 
@@ -157,16 +183,32 @@ exports.getInternalUsers = async (req, res) => {
       STATUS_FILTERS[String(req.query.status || "").toLowerCase()];
     if (statusFilter) Object.assign(filter, statusFilter);
 
+    // Acting Admin of this team (role OfficeAdmin) — same scope / search / status
+    const actingFilter = { ...filter, ...actingAdminFilter() };
+
     // ── Legacy (no `page`): unchanged response for existing screens ──
     if (req.query.page === undefined) {
-      const docs = await User.find(filter)
-        .select("-password +inviteTokenHash")
-        .populate("createdBy", "preferredName email role");
+      const findRows = (f) =>
+        User.find(f)
+          .select("-password +inviteTokenHash")
+          .populate("createdBy", "preferredName email role");
+      const [docs, actingDocs] = await Promise.all([
+        findRows(filter),
+        findRows(actingFilter),
+      ]);
 
-      // Same rows as before (inviteAcceptedAt was already returned) + invitePending
-      const users = docs.map((doc) =>
-        withInvitePending(doc.toJSON(), { keepAcceptedAt: true }),
-      );
+      // Same rows as before (inviteAcceptedAt was already returned) + invitePending;
+      // Acting Admin rows are appended (none → identical response)
+      const users = [
+        ...docs.map((doc) =>
+          withInvitePending(doc.toJSON(), { keepAcceptedAt: true }),
+        ),
+        ...actingDocs.map((doc) =>
+          withInvitePending(withPublicDelegation(doc.toJSON()), {
+            keepAcceptedAt: true,
+          }),
+        ),
+      ];
 
       return sendSuccess(res, "Internal users retrieved successfully", {
         users,
@@ -180,24 +222,37 @@ exports.getInternalUsers = async (req, res) => {
       ? requestedLimit
       : DEFAULT_LIMIT;
 
+    // Team members + the team's Acting Admin in one sorted page
+    const { role: memberRoleFilter, ...pageFilter } = filter;
+    pageFilter.$and = [
+      { $or: [{ role: memberRoleFilter }, { ...actingAdminFilter() }] },
+    ];
+
     const [rows, total] = await Promise.all([
-      User.find(filter)
-        .select(`${TEAM_MEMBER_FIELDS} inviteAcceptedAt +inviteTokenHash`)
+      User.find(pageFilter)
+        .select(
+          `${TEAM_MEMBER_FIELDS} adminDelegation inviteAcceptedAt +inviteTokenHash`,
+        )
         .sort({ createdAt: -1, _id: -1 }) // stable order across pages
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
-      User.countDocuments(filter),
+      User.countDocuments(pageFilter),
     ]);
 
     return sendSuccess(res, "Internal users retrieved successfully", {
-      users: rows.map((row) => withInvitePending(row)),
+      users: rows.map((row) => withInvitePending(withPublicDelegation(row))),
       pagination: {
         current: page,
         pages: Math.max(Math.ceil(total / limit), 1),
         total,
         limit,
       },
+      // Team Admin viewers only (other roles: response unchanged): may they
+      // promote / remove the Acting Admin? Not an Acting Admin, not Login As.
+      ...(req.user.role === "OfficeAdmin" && {
+        canManageAdminAccess: !isActingAdmin(req.user) && !req.isImpersonated,
+      }),
     });
   } catch (err) {
     console.error(err);
@@ -231,19 +286,27 @@ const toMemberDetail = (u) => ({
     addedThisMonth: 0, // TODO(Printfection): budget top-ups this month
     canIssueSwag: Boolean(u.printfection?.canIssueSwag),
   },
+  // Acting Admin only (undefined → omitted from JSON for everyone else)
+  adminDelegation: publicDelegation(u.adminDelegation),
 });
 
+// Team members only. includeActingAdmin: also the team's Acting Admin
+// (read-only detail panel) — every change path keeps the member-only rule.
 const findScopedMember = async (
   performer,
   id,
   fields = MEMBER_DETAIL_FIELDS,
+  { includeActingAdmin = false } = {},
 ) => {
   if (!mongoose.Types.ObjectId.isValid(id)) return null;
   const scope = await getTeamScope(performer);
   if (!scope) return null;
+  const roleRule = includeActingAdmin
+    ? { $or: [{ role: { $in: INTERNAL_ROLES } }, actingAdminFilter()] }
+    : { role: { $in: INTERNAL_ROLES } };
   return User.findOne({
     _id: id,
-    role: { $in: INTERNAL_ROLES },
+    ...roleRule,
     ...scope,
   }).select(fields);
 };
@@ -270,7 +333,12 @@ exports.resendInternalUserInvite = async (req, res) => {
 // GET /api/officeAdmin/internal-users/:id
 exports.getInternalUserDetail = async (req, res) => {
   try {
-    const member = await findScopedMember(req.user, req.params.id);
+    const member = await findScopedMember(
+      req.user,
+      req.params.id,
+      `${MEMBER_DETAIL_FIELDS} adminDelegation`,
+      { includeActingAdmin: true },
+    );
     if (!member) return sendError(res, "Team member not found", 404);
     return sendSuccess(res, "Team member retrieved", toMemberDetail(member));
   } catch (err) {
@@ -388,7 +456,9 @@ exports.deleteInternalUser = async (req, res) => {
     }
 
     const isTeamUser = INTERNAL_ROLES.includes(target.role);
-    const isCreator = target.createdBy?.equals(req.user._id);
+    // Acting Admin → the original Team Admin's members
+    const teamAnchorId = await getTeamAnchorId(req.user);
+    const isCreator = target.createdBy?.equals(teamAnchorId);
     const allowed = isTeamUser && (req.user.role === "Admin" || isCreator);
 
     if (!allowed) {
@@ -426,5 +496,70 @@ exports.updateInternalUserRole = async (req, res) => {
     });
   } catch (err) {
     return sendError(res, "Failed to update internal user role", 500);
+  }
+};
+
+// ─── Acting Team Admin (Settings → My Team → Promote / Remove admin) ────────
+// Only the original Team Admin (not an Acting Admin, not Login As) may change
+// it, after re-entering their password. Target = an active InternalTeam member
+// of their own team with an accepted invite; one Acting Admin per team.
+const ACTING_ADMIN_FIELDS = `${MEMBER_DETAIL_FIELDS} adminDelegation`;
+
+// Login As → id → self → (Acting Admin → 403) → password: see the service
+const onlyOriginalTeamAdmin = async (req) =>
+  isActingAdmin(req.user)
+    ? { status: 403, message: "Only the Team Admin can change admin access" }
+    : null;
+
+// The primary Team Admin's team: own id for the primary, teamAdminOf for an
+// additional Team Admin (same access; Acting Admins are refused above)
+const ownTeam = async (req) => ({ teamAdminId: await getTeamAnchorId(req.user) });
+
+const sendGuardError = (res, guard) =>
+  sendError(res, guard.message, guard.status, guard.code && { code: guard.code });
+
+// POST /api/officeAdmin/internal-users/:id/promote-admin  { password }
+exports.promoteTeamAdmin = async (req, res) => {
+  try {
+    const result = await promoteActingAdmin({
+      req,
+      targetId: req.params.id,
+      resolveTeamAdminId: () => ownTeam(req),
+      actorCheck: onlyOriginalTeamAdmin,
+      fields: ACTING_ADMIN_FIELDS,
+    });
+    if (result.error) return sendGuardError(res, result.error);
+
+    return sendSuccess(
+      res,
+      "Team member is now the Acting Admin",
+      toMemberDetail(result.user),
+    );
+  } catch (err) {
+    console.error("promoteTeamAdmin error:", err?.name);
+    return sendError(res, "Failed to promote team member", 500);
+  }
+};
+
+// POST /api/officeAdmin/internal-users/:id/demote-admin  { password }
+exports.demoteTeamAdmin = async (req, res) => {
+  try {
+    const result = await demoteActingAdmin({
+      req,
+      targetId: req.params.id,
+      resolveTeamAdminId: () => ownTeam(req),
+      actorCheck: onlyOriginalTeamAdmin,
+      fields: ACTING_ADMIN_FIELDS,
+    });
+    if (result.error) return sendGuardError(res, result.error);
+
+    return sendSuccess(
+      res,
+      "Acting Admin access removed",
+      toMemberDetail(result.user),
+    );
+  } catch (err) {
+    console.error("demoteTeamAdmin error:", err?.name);
+    return sendError(res, "Failed to remove Acting Admin", 500);
   }
 };

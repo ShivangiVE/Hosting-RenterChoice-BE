@@ -2,6 +2,11 @@ const fs = require("fs");
 const pdfParse = require("pdf-parse");
 const { createWorker } = require("tesseract.js");
 
+// Tesseract reads images only. PDFs use their text layer; a scanned PDF
+// (no text) gets empty fields and the vendor types them in.
+const OCR_MIMETYPES = ["image/jpeg", "image/png"];
+const MIN_TEXT_LENGTH = 20;
+
 async function extractViaTextLayer(filePath) {
   const buffer = fs.readFileSync(filePath);
   const { text } = await pdfParse(buffer);
@@ -9,10 +14,17 @@ async function extractViaTextLayer(filePath) {
 }
 
 async function extractViaOCR(filePath) {
-  const worker = await createWorker("eng");
-  const { data } = await worker.recognize(filePath);
-  await worker.terminate();
-  return data.text || "";
+  let worker;
+  try {
+    // errorHandler: without it tesseract.js also throws inside its worker
+    // message listener on a failed job → uncaughtException → process exit.
+    // The rejected promise still reaches the catch in getDocumentText.
+    worker = await createWorker("eng", undefined, { errorHandler: () => {} });
+    const { data } = await worker.recognize(filePath);
+    return data?.text || "";
+  } finally {
+    if (worker) await worker.terminate().catch(() => {}); // never leak the thread
+  }
 }
 
 exports.getDocumentText = async ({ filePath, mimeType }) => {
@@ -23,13 +35,16 @@ exports.getDocumentText = async ({ filePath, mimeType }) => {
       rawText = await extractViaTextLayer(filePath);
     }
 
-    if (!rawText || rawText.trim().length < 20) {
+    if (
+      (!rawText || rawText.trim().length < MIN_TEXT_LENGTH) &&
+      OCR_MIMETYPES.includes(mimeType)
+    ) {
       rawText = await extractViaOCR(filePath);
     }
 
     return { rawText, blocks: [], provider: "local" };
   } catch (err) {
-    console.error("Local document extraction failed:", err.message);
+    console.error("Local document extraction failed:", err?.name || "Error");
     return { rawText: "", blocks: [], provider: "local" };
   }
 };

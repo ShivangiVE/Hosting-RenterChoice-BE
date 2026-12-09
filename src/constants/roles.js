@@ -69,8 +69,24 @@ const VENDOR_CHAT_STAFF_ROLES = ["InternalTeam", "OfficeAdmin"];
 const VENDOR_CHAT_SEND_ROLES = ["Admin", ...VENDOR_CHAT_STAFF_ROLES];
 const VENDOR_CHAT_READ_ROLES = VENDOR_CHAT_SEND_ROLES;
 
+// Who can create a bill for a vendor company from the Company Ledger
+// (internal roles that can open company pages and have Accounts access;
+// no brokerage roles for now)
+const BILL_CREATE_ROLES = [
+  "Admin",
+  "OfficeAdmin",
+  "AccountsTeam",
+  "LeaseTeam",
+  "LandlordsTeam",
+  INTERNAL_TEAM,
+];
+
 // Who can create / change / remove team users (Office Admin routes)
 const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
+
+// Temporary Team Admin cover ("Acting Admin", My Team → Promote). Who the
+// original Team Admin may promote — widen here only (must stay ⊆ TEAM_ROLES).
+const ADMIN_DELEGATION_ELIGIBLE_ROLES = [INTERNAL_TEAM];
 
 // Lower admins allowed to run a scoped force password reset (when enabled)
 const FORCE_RESET_SCOPED_ADMIN_ROLES = ["BrokerageAdmin", "OfficeAdmin"];
@@ -81,6 +97,25 @@ const FORCE_RESET_TARGET_ROLES = {
   OfficeAdmin: [...TEAM_ROLES],
 };
 
+// Display names only (emails, messages, audit text). Never compare or store
+// these: role values stay as they are. Roles not listed show their value.
+const ROLE_LABELS = {
+  BrokerageAdmin: "Brokerage Admin",
+  OfficeAdmin: "Team Admin",
+  BrokerageAccounts: "Brokerage Accounts",
+  BrokerageUser: "Brokerage User",
+  AccountsTeam: "Team Accounts",
+  RepairsTeam: "Repair User",
+  LeaseTeam: "Lease User",
+  MarketingTeam: "Marketing User",
+  LandlordsTeam: "Landlord User",
+  InspectionClerk: "Inspection Clerk",
+  InternalTeam: "Team User",
+};
+
+const roleLabel = (role) =>
+  Object.prototype.hasOwnProperty.call(ROLE_LABELS, role) ? ROLE_LABELS[role] : role;
+
 module.exports = {
   INTERNAL_TEAM,
   INTERNAL_TEAM_ROLES,
@@ -89,6 +124,7 @@ module.exports = {
   BROKERAGE_STAFF_ROLES,
   INTERNAL_ROLES,
   ACCOUNTS_ROLES,
+  BILL_CREATE_ROLES,
   ALLOWED_INTERNAL_ROLES,
   WORK_ORDER_ROLES,
   WORK_ORDER_AND_VENDOR_ROLES,
@@ -100,6 +136,9 @@ module.exports = {
   VENDOR_CHAT_SEND_ROLES,
   VENDOR_CHAT_READ_ROLES,
   TEAM_MANAGER_ROLES,
+  ADMIN_DELEGATION_ELIGIBLE_ROLES,
   FORCE_RESET_SCOPED_ADMIN_ROLES,
   FORCE_RESET_TARGET_ROLES,
+  ROLE_LABELS,
+  roleLabel,
 };

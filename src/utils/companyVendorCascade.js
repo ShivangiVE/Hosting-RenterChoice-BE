@@ -4,6 +4,9 @@ const User = require("../models/User");
 const UserStatusLog = require("../models/UserStatusLog");
 const AuditService = require("../services/auditService");
 const endUserSessions = require("./endUserSessions");
+const {
+  catchUpVendorAssignmentsSafe,
+} = require("../services/vendorAssignmentCatchUp");
 
 // A company's vendors go off / come back with it. Same rules as the team
 // cascade (teamController): only active vendors are switched off, marked with
@@ -152,6 +155,8 @@ const reactivateCompanyWithVendors = async (req, companyId) => {
   });
 
   logVendorStatus(req, vendorIds, true);
+  // Returning vendors join the company's assignments still awaiting acceptance
+  catchUpVendorAssignmentsSafe(vendorIds);
   return { company, vendorCount: vendorIds.length };
 };
 

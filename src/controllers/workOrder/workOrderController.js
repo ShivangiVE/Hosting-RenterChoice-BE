@@ -10,6 +10,11 @@ const ServiceAgreement = require("../../models/ServiceAgreement");
 const User = require("../../models/User");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const WorkOrder = require("../../models/WorkOrder");
+const {
+  workOrderHasStaffBill,
+  STAFF_BILL_CONFLICT_MESSAGE,
+  STAFF_BILL_EXISTS,
+} = require("../../utils/staffBill");
 const Counter = require("../../utils/Counter");
 const { findDynamicStatus } = require("../../utils/dynamicStatus");
 const {
@@ -55,7 +60,10 @@ const {
   notifyInternalUsers,
 } = require("../../services/internalNotificationService");
 const { getFileType } = require("../../utils/fileType");
-const { finalizeInvoice } = require("../../services/invoiceFinalizeService");
+const {
+  finalizeInvoice,
+  INVOICE_FINALIZE_REJECTED,
+} = require("../../services/invoiceFinalizeService");
 const {
   assignBillNumberIfMissing,
 } = require("../../utils/generateAccountNumber");
@@ -83,13 +91,16 @@ const {
 } = require("../../utils/serviceAgreementNumbering");
 const { computeNextCycleDates } = require("../../utils/dateMath");
 const {
-  scheduleAcceptDeclineReminder,
   resolveAcceptDeclineReminder,
   scheduleTenantContactReminder,
   applyDynamicStatusChangeSideEffects,
   scheduleInvoiceVendorReminder,
   scheduleKeyReturnReminder,
 } = require("../../services/workOrderReminderService");
+const {
+  notifyVendorAssigned,
+  notifyVendorAssignedSA,
+} = require("../../services/vendorAssignmentNotifier");
 const AuditService = require("../../services/auditService");
 const { diffFields, WO_AUDIT_FIELDS, SA_AUDIT_FIELDS, IR_AUDIT_FIELDS } = require("../../services/audit/diffFields");
 const { UNIT_LEVEL_ASSIGNMENT } = require("../../config/featureFlags");
@@ -367,14 +378,6 @@ exports.createWorkOrder = withUploadCleanup(async (req, res) => {
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
-
       vendorResponses = vendorIds.map((userId) => ({
         user: userId,
         response: "pending",
@@ -443,38 +446,6 @@ exports.createWorkOrder = withUploadCleanup(async (req, res) => {
     return sendError(res, err.message || "Failed to create work order", 500);
   }
 });
-
-// Shared fan-out notifier
-async function notifyVendorAssigned(workOrder, vendorIds) {
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      createNotification({
-        user: vendorId,
-        role: "Vendor",
-        type: "WORK_ORDER_ASSIGNED",
-        title: "New Work Order Available",
-        message: `A new work order (${workOrder.workOrderNumber}) is available. Please Accept or Decline.`,
-        entityType: "WorkOrder",
-        entityId: workOrder._id,
-      }),
-    ),
-  );
-
-  const io = getIO();
-  vendorIds.forEach((vendorId) => {
-    io.to(`user:${vendorId.toString()}`).emit("vendor:new-work-order", {
-      workOrderId: workOrder._id,
-      workOrderNumber: workOrder.workOrderNumber,
-    });
-  });
-
-  // ── REMINDER ENGINE: every 24h for 2 business days until they respond ──
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      scheduleAcceptDeclineReminder(workOrder, vendorId),
-    ),
-  );
-}
 
 // Get all work orders
 exports.getWorkOrders = async (req, res) => {
@@ -1444,7 +1415,7 @@ exports.updateWorkOrder = withUploadCleanup(async (req, res) => {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
         return sendError(
           res,
-          "Only Admin or Office Admin can reassign the vendor company",
+          "Only Admin or Team Admin can reassign the vendor company",
           403,
         );
       }
@@ -1452,13 +1423,6 @@ exports.updateWorkOrder = withUploadCleanup(async (req, res) => {
       if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       const defaultStatus = await WODynamicStatus.findOne({ isDefault: true });
       if (!defaultStatus) {
@@ -2325,9 +2289,19 @@ exports.markWorkOrderCompleted = async (req, res) => {
           400,
         );
       }
-      await finalizeInvoice(workOrder, req.body.invoiceId, req.user._id);
+      // Invoice must be this work order's and the calling vendor's
+      // (internal callers: the work order's assigned vendor)
+      await finalizeInvoice(
+        workOrder,
+        req.body.invoiceId,
+        req.user._id,
+        req.user.role === "Vendor" ? req.user._id : workOrder.vendor,
+      );
       // ── Assign bill number now that the invoice is finalized ──────────
-      await assignBillNumberIfMissing(req.body.invoiceId);
+      // A failure never stops completion (no number until backfilled)
+      await assignBillNumberIfMissing(req.body.invoiceId).catch((err) =>
+        console.error("Bill number assignment failed:", err.name),
+      );
     }
 
     if (workOrder.keyIssued === true && !keyReturnOption) {
@@ -2453,6 +2427,8 @@ exports.markWorkOrderCompleted = async (req, res) => {
       validateKey: true,
     });
 
+    // Saved only while still open (a staff bill may have closed it meanwhile)
+    workOrder.$where = { status: "open" };
     await workOrder.save();
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "completed", actionDetails: `Work order ${workOrder.workOrderNumber} marked completed${invoiceOption === "upload_now" ? " with invoice" : invoiceOption === "upload_later" ? ", invoice to follow" : ""}${note ? " (completion note added)" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
@@ -2498,6 +2474,24 @@ exports.markWorkOrderCompleted = async (req, res) => {
       workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (err) {
+    if (err.code === STAFF_BILL_EXISTS) {
+      return sendError(res, err.message, 409);
+    }
+    if (err.code === INVOICE_FINALIZE_REJECTED) {
+      return sendError(res, err.message, err.statusCode);
+    }
+    if (err.name === "DocumentNotFoundError") {
+      const staffBilled = await workOrderHasStaffBill(req.params.id).catch(
+        () => false,
+      );
+      return sendError(
+        res,
+        staffBilled
+          ? STAFF_BILL_CONFLICT_MESSAGE
+          : "This work order was updated at the same time. Please refresh and try again.",
+        409,
+      );
+    }
     return sendError(res, err.message || "Failed to complete work order", 500);
   }
 };
@@ -2528,6 +2522,11 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
         "Invoice can only be uploaded after work order is completed",
         400,
       );
+    }
+
+    // Staff already created the bill for this work order
+    if (await workOrderHasStaffBill(workOrder._id)) {
+      return sendError(res, STAFF_BILL_CONFLICT_MESSAGE, 409);
     }
 
     if (!req.files || req.files.length === 0) {
@@ -2575,6 +2574,8 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       validateKey: false,
     });
 
+    // Saved only if the work order's invoice is unchanged (a staff bill wins)
+    workOrder.$where = { invoice: workOrder.invoice ?? null };
     await workOrder.save();
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber} (${req.files.length} file(s))`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
@@ -2596,6 +2597,9 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (err) {
+    if (err.name === "DocumentNotFoundError") {
+      return sendError(res, STAFF_BILL_CONFLICT_MESSAGE, 409);
+    }
     return sendError(res, err.message || "Failed to upload invoice", 500);
   }
 };
@@ -3157,7 +3161,7 @@ exports.reassignWorkOrder = async (req, res) => {
     if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
       return sendError(
         res,
-        "Only Admin or Office Admin can reassign work orders",
+        "Only Admin or Team Admin can reassign work orders",
         403,
       );
     }
@@ -3221,13 +3225,6 @@ exports.reassignWorkOrder = async (req, res) => {
       vendorIdsToNotify = [vendorUser._id];
     } else {
       const vendorIds = await resolveCompanyVendorIds(assignTo);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       workOrder.assignmentType = "company";
       workOrder.assignedCompany = assignTo;
@@ -4027,14 +4024,6 @@ exports.createServiceAgreement = withUploadCleanup(async (req, res) => {
       assignmentType = "company";
       const vendorIds = await resolveCompanyVendorIds(company);
 
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
-
       vendorResponses = vendorIds.map((userId) => ({
         user: userId,
         response: "pending",
@@ -4130,31 +4119,6 @@ exports.createServiceAgreement = withUploadCleanup(async (req, res) => {
     );
   }
 });
-
-// Shared fan-out notifier for Service Agreements (mirrors notifyVendorAssigned for WorkOrder)
-async function notifyVendorAssignedSA(serviceAgreement, vendorIds) {
-  await Promise.all(
-    vendorIds.map((vendorId) =>
-      createNotification({
-        user: vendorId,
-        role: "Vendor",
-        type: "SERVICE_AGREEMENT_ASSIGNED",
-        title: "New Service Agreement Available",
-        message: `A new service agreement (${serviceAgreement.serviceAgreementNumber}) is available. Please Accept or Decline.`,
-        entityType: "ServiceAgreement",
-        entityId: serviceAgreement._id,
-      }),
-    ),
-  );
-
-  const io = getIO();
-  vendorIds.forEach((vendorId) => {
-    io.to(`user:${vendorId.toString()}`).emit("vendor:new-service-agreement", {
-      serviceAgreementId: serviceAgreement._id,
-      serviceAgreementNumber: serviceAgreement.serviceAgreementNumber,
-    });
-  });
-}
 
 // Get all service agreements
 exports.getServiceAgreements = async (req, res) => {
@@ -5048,7 +5012,7 @@ exports.updateServiceAgreement = withUploadCleanup(async (req, res) => {
       if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
         return sendError(
           res,
-          "Only Admin or Office Admin can reassign the vendor company",
+          "Only Admin or Team Admin can reassign the vendor company",
           403,
         );
       }
@@ -5056,13 +5020,6 @@ exports.updateServiceAgreement = withUploadCleanup(async (req, res) => {
       if (!(await ensureAssignableCompany(req, res, incomingCompany))) return;
 
       const vendorIds = await resolveCompanyVendorIds(incomingCompany);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
 
       updateData.assignmentType = "company";
       updateData.assignedCompany = incomingCompany;
@@ -5327,7 +5284,7 @@ exports.reassignServiceAgreement = async (req, res) => {
     if (!["Admin", "OfficeAdmin"].includes(req.user.role)) {
       return sendError(
         res,
-        "Only Admin or Office Admin can reassign service agreements",
+        "Only Admin or Team Admin can reassign service agreements",
         403,
       );
     }
@@ -5370,13 +5327,6 @@ exports.reassignServiceAgreement = async (req, res) => {
       }
 
       const vendorIds = await resolveCompanyVendorIds(assignTo);
-      if (vendorIds.length === 0) {
-        return sendError(
-          res,
-          "This company has no active vendor users to assign",
-          400,
-        );
-      }
       sa.assignmentType = "company";
       sa.assignedCompany = assignTo;
       sa.vendor = null;

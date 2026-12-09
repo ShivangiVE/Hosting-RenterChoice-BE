@@ -69,13 +69,13 @@ exports.createOfficeAdmin = async (req, res) => {
 
     return sendSuccess(
       res,
-      createdWithInviteMessage("Office admin", user.email, inviteEmailSent),
+      createdWithInviteMessage("Team Admin", user.email, inviteEmailSent),
       { ...toCreatedUser(user), inviteEmailSent },
       201,
     );
   } catch (err) {
     console.error("createOfficeAdmin error:", err);
-    return sendError(res, "Failed to create office admin", 500);
+    return sendError(res, "Failed to create Team Admin", 500);
   }
 };
 
@@ -142,9 +142,9 @@ exports.getMyOfficeAdmins = async (req, res) => {
         ),
       );
 
-    return sendSuccess(res, "Office admins retrieved", { officeAdmins });
+    return sendSuccess(res, "Team Admins retrieved", { officeAdmins });
   } catch (err) {
-    return sendError(res, "Failed to fetch office admins", 500);
+    return sendError(res, "Failed to fetch Team Admins", 500);
   }
 };
 
@@ -200,7 +200,7 @@ exports.resendOfficeAdminInvite = async (req, res) => {
       _id: req.params.id,
       ...myOfficeAdminsFilter(req.user._id),
     }).select(INVITE_SELECT);
-    if (!admin) return sendError(res, "Office admin not found", 404);
+    if (!admin) return sendError(res, "Team Admin not found", 404);
 
     return sendResendResult(res, await resendUserInvite(admin));
   } catch (err) {
@@ -221,7 +221,7 @@ exports.getOfficeAdminTeam = async (req, res) => {
       createdBy: req.user._id,
     });
 
-    if (!officeAdmin) return sendError(res, "Office admin not found", 404);
+    if (!officeAdmin) return sendError(res, "Team Admin not found", 404);
 
     const teamMembers = await User.find({
       createdBy: officeAdminId,
@@ -274,7 +274,7 @@ exports.impersonateOfficeAdmin = async (req, res) => {
       ...myOfficeAdminsFilter(req.user._id),
     });
 
-    if (!target) return sendError(res, "Office admin not found", 404);
+    if (!target) return sendError(res, "Team Admin not found", 404);
     if (target.isActive === false) {
       return sendError(
         res,
@@ -297,6 +297,7 @@ exports.impersonateOfficeAdmin = async (req, res) => {
         email: target.email,
         preferredName: target.preferredName,
         role: target.role,
+        isLPM: Boolean(target.isLPM),
       },
     });
   } catch (err) {
@@ -359,12 +360,12 @@ exports.deleteOfficeAdmin = async (req, res) => {
       createdBy: req.user._id,
     });
 
-    if (!target) return sendError(res, "Office admin not found", 404);
+    if (!target) return sendError(res, "Team Admin not found", 404);
 
     await User.findByIdAndDelete(req.params.id);
-    return sendSuccess(res, "Office admin deleted successfully");
+    return sendSuccess(res, "Team Admin deleted successfully");
   } catch (err) {
-    return sendError(res, "Failed to delete office admin", 500);
+    return sendError(res, "Failed to delete Team Admin", 500);
   }
 };
 

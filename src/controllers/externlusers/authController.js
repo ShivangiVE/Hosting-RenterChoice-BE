@@ -25,6 +25,9 @@ const {
 } = require("../../utils/forceReset/sessionCheck");
 const { uploadFile, deleteFile } = require("../../utils/storageService");
 const Company = require("../../models/ContactCards/Company");
+const {
+  catchUpVendorAssignmentsSafe,
+} = require("../../services/vendorAssignmentCatchUp");
 
 const INVITE_INVALID_MSG =
   "This invitation link is invalid or has already been used. Please ask your property manager to resend it.";
@@ -161,7 +164,7 @@ async function claimInvitedOwner(
 const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
 
 // Forgot/reset by OTP is shared by every portal (internal staff use the same screens)
-const { INTERNAL_ROLES } = require("../../constants/roles");
+const { INTERNAL_ROLES, roleLabel } = require("../../constants/roles");
 const PASSWORD_RESET_ROLES = [...EXTERNAL_ROLES, ...INTERNAL_ROLES];
 
 const generateToken = require("../../utils/generateToken");
@@ -399,6 +402,9 @@ exports.register = async (req, res, next) => {
       await session.endSession();
     }
 
+    // A new vendor joins their company's assignments still awaiting acceptance
+    if (role === "Vendor") catchUpVendorAssignmentsSafe([user._id]);
+
     const token = generateToken({
       user,
       platform: "web",
@@ -588,7 +594,7 @@ exports.login = async (req, res, next) => {
     if (user.role !== role) {
       return sendError(
         res,
-        `Role mismatch. You are registered as ${user.role}. Please log in using the correct role.`,
+        `Role mismatch. You are registered as ${roleLabel(user.role)}. Please log in using the correct role.`,
         403,
       );
     }

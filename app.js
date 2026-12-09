@@ -59,7 +59,9 @@ const app = express();
 // Render/Vercel sit behind a proxy — needed so rate limiting sees real user IPs
 app.set("trust proxy", 1);
 // Only our frontend(s) may call the API
-app.use(cors({ origin: allowedOrigins }));
+// maxAge: browsers cache the preflight for 10 min (one less round trip per call)
+// app.use(cors({ origin: allowedOrigins }));
+app.use(cors({ origin: allowedOrigins, maxAge: 600 }));
 app.use(express.json());
 // Prod: Testing Ends
 

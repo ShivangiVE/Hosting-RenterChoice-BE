@@ -6,6 +6,7 @@ const Bank = require("../../models/Accounts/Bank");
 const { generateAccountNumber } = require("../../utils/generateAccountNumber");
 const { encryptField, decryptField } = require("../../utils/fieldEncryption");
 const { sendSuccess, sendError } = require("../../utils/response");
+const { escapeRegex } = require("../../utils/stringUtils");
 const resolveCompanyVendorIds = require("../../utils/resolveCompanyVendorIds");
 const {
   buildWorkOrderFilter,
@@ -25,6 +26,9 @@ const {
   findCompanyInScope,
   getCompanyScopeFilter,
 } = require("../../utils/contactCardScope");
+
+// Query-string search text; non-strings (e.g. ?search[$ne]=x) count as empty
+const searchText = (value) => (typeof value === "string" ? value : "");
 
 // Team scope guard: true when the company is visible to the caller,
 // otherwise sends 404 (never reveals out-of-scope companies exist)
@@ -94,9 +98,23 @@ exports.createCompany = async (req, res) => {
     return sendSuccess(res, "Company created successfully", { company }, 201);
   } catch (err) {
     if (err.code === 11000) {
+      // Name index, alone or as part of a compound index (e.g. team + name)
+      const keys = err.keyPattern || err.keyValue || {};
+      if (Object.prototype.hasOwnProperty.call(keys, "companyNameNormalized")) {
+        return sendError(
+          res,
+          "A company with this name already exists. Please contact your administrator.",
+          400,
+        );
+      }
+      // Another unique index (e.g. account number): field name only, no values
+      console.error(
+        "createCompany duplicate key on field:",
+        Object.keys(keys).join(",") || "unknown",
+      );
       return sendError(
         res,
-        "A company with this name already exists. Please contact your administrator.",
+        "Something went wrong while creating the company. Please try again.",
         400,
       );
     }
@@ -107,7 +125,8 @@ exports.createCompany = async (req, res) => {
 // List of Companies
 exports.listCompanies = async (req, res) => {
   try {
-    const { search = "", vendorType = "", page = 1, limit = 50 } = req.query;
+    const { vendorType = "", page = 1, limit = 50 } = req.query;
+    const search = searchText(req.query.search);
 
     // Team scope — null means Admin (no restriction)
     const scope = await getContactCardScope(req.user);
@@ -119,7 +138,7 @@ exports.listCompanies = async (req, res) => {
 
     if (search) {
       query.companyName = {
-        $regex: search.trim(),
+        $regex: escapeRegex(search.trim()),
         $options: "i",
       };
     }
@@ -206,7 +225,8 @@ exports.getCompanyDetails = async (req, res) => {
 
 exports.searchCompanies = async (req, res) => {
   try {
-    const { q = "", limit = 20 } = req.query;
+    const { limit = 20 } = req.query;
+    const q = searchText(req.query.q);
 
     // Team scope — null means Admin (no restriction)
     const scopeFilter = await getCompanyScopeFilter(req.user);
@@ -215,7 +235,7 @@ exports.searchCompanies = async (req, res) => {
 
     if (q.trim()) {
       // Uses the companyNameNormalized index for fast prefix/substring search
-      query.companyName = { $regex: q.trim(), $options: "i" };
+      query.companyName = { $regex: escapeRegex(q.trim()), $options: "i" };
     }
 
     const companies = await Company.find(query)
@@ -449,7 +469,7 @@ exports.updateCompany = async (req, res) => {
       },
       { new: true },
     ).populate([
-      { path: "vendorType", select: "preferredName" },
+      { path: "vendorType", select: "name" },
       { path: "lastUpdatedBy", select: "preferredName email" },
     ]);
 

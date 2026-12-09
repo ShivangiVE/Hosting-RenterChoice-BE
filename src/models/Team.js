@@ -114,6 +114,11 @@ const teamSchema = new mongoose.Schema(
     },
     statusReason: { type: String, trim: true, default: "" },
 
+    // Bumped each time Team Admins are added from Edit Team: the add is a
+    // compare-and-swap on it, so concurrent adds can't pass the 5-admin limit.
+    // Absent on teams that never had one added (no migration needed).
+    adminsVersion: { type: Number, select: false },
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
