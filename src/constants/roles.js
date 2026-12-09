@@ -69,6 +69,18 @@ const VENDOR_CHAT_STAFF_ROLES = ["InternalTeam", "OfficeAdmin"];
 const VENDOR_CHAT_SEND_ROLES = ["Admin", ...VENDOR_CHAT_STAFF_ROLES];
 const VENDOR_CHAT_READ_ROLES = VENDOR_CHAT_SEND_ROLES;
 
+// Who can create a bill for a vendor company from the Company Ledger
+// (internal roles that can open company pages and have Accounts access;
+// no brokerage roles for now)
+const BILL_CREATE_ROLES = [
+  "Admin",
+  "OfficeAdmin",
+  "AccountsTeam",
+  "LeaseTeam",
+  "LandlordsTeam",
+  INTERNAL_TEAM,
+];
+
 // Who can create / change / remove team users (Office Admin routes)
 const TEAM_MANAGER_ROLES = ["Admin", "BrokerageAdmin", "OfficeAdmin"];
 
@@ -93,6 +105,7 @@ module.exports = {
   BROKERAGE_STAFF_ROLES,
   INTERNAL_ROLES,
   ACCOUNTS_ROLES,
+  BILL_CREATE_ROLES,
   ALLOWED_INTERNAL_ROLES,
   WORK_ORDER_ROLES,
   WORK_ORDER_AND_VENDOR_ROLES,

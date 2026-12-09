@@ -10,6 +10,11 @@ const ServiceAgreement = require("../../models/ServiceAgreement");
 const User = require("../../models/User");
 const WODynamicStatus = require("../../models/WODynamicStatus");
 const WorkOrder = require("../../models/WorkOrder");
+const {
+  workOrderHasStaffBill,
+  STAFF_BILL_CONFLICT_MESSAGE,
+  STAFF_BILL_EXISTS,
+} = require("../../utils/staffBill");
 const Counter = require("../../utils/Counter");
 const { findDynamicStatus } = require("../../utils/dynamicStatus");
 const {
@@ -55,7 +60,10 @@ const {
   notifyInternalUsers,
 } = require("../../services/internalNotificationService");
 const { getFileType } = require("../../utils/fileType");
-const { finalizeInvoice } = require("../../services/invoiceFinalizeService");
+const {
+  finalizeInvoice,
+  INVOICE_FINALIZE_REJECTED,
+} = require("../../services/invoiceFinalizeService");
 const {
   assignBillNumberIfMissing,
 } = require("../../utils/generateAccountNumber");
@@ -2281,9 +2289,19 @@ exports.markWorkOrderCompleted = async (req, res) => {
           400,
         );
       }
-      await finalizeInvoice(workOrder, req.body.invoiceId, req.user._id);
+      // Invoice must be this work order's and the calling vendor's
+      // (internal callers: the work order's assigned vendor)
+      await finalizeInvoice(
+        workOrder,
+        req.body.invoiceId,
+        req.user._id,
+        req.user.role === "Vendor" ? req.user._id : workOrder.vendor,
+      );
       // ── Assign bill number now that the invoice is finalized ──────────
-      await assignBillNumberIfMissing(req.body.invoiceId);
+      // A failure never stops completion (no number until backfilled)
+      await assignBillNumberIfMissing(req.body.invoiceId).catch((err) =>
+        console.error("Bill number assignment failed:", err.name),
+      );
     }
 
     if (workOrder.keyIssued === true && !keyReturnOption) {
@@ -2409,6 +2427,8 @@ exports.markWorkOrderCompleted = async (req, res) => {
       validateKey: true,
     });
 
+    // Saved only while still open (a staff bill may have closed it meanwhile)
+    workOrder.$where = { status: "open" };
     await workOrder.save();
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "completed", actionDetails: `Work order ${workOrder.workOrderNumber} marked completed${invoiceOption === "upload_now" ? " with invoice" : invoiceOption === "upload_later" ? ", invoice to follow" : ""}${note ? " (completion note added)" : ""}`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
@@ -2454,6 +2474,24 @@ exports.markWorkOrderCompleted = async (req, res) => {
       workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (err) {
+    if (err.code === STAFF_BILL_EXISTS) {
+      return sendError(res, err.message, 409);
+    }
+    if (err.code === INVOICE_FINALIZE_REJECTED) {
+      return sendError(res, err.message, err.statusCode);
+    }
+    if (err.name === "DocumentNotFoundError") {
+      const staffBilled = await workOrderHasStaffBill(req.params.id).catch(
+        () => false,
+      );
+      return sendError(
+        res,
+        staffBilled
+          ? STAFF_BILL_CONFLICT_MESSAGE
+          : "This work order was updated at the same time. Please refresh and try again.",
+        409,
+      );
+    }
     return sendError(res, err.message || "Failed to complete work order", 500);
   }
 };
@@ -2484,6 +2522,11 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
         "Invoice can only be uploaded after work order is completed",
         400,
       );
+    }
+
+    // Staff already created the bill for this work order
+    if (await workOrderHasStaffBill(workOrder._id)) {
+      return sendError(res, STAFF_BILL_CONFLICT_MESSAGE, 409);
     }
 
     if (!req.files || req.files.length === 0) {
@@ -2531,6 +2574,8 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       validateKey: false,
     });
 
+    // Saved only if the work order's invoice is unchanged (a staff bill wins)
+    workOrder.$where = { invoice: workOrder.invoice ?? null };
     await workOrder.save();
     AuditService.logActivity({ entityType: "work_order", entityId: workOrder._id, action: "uploaded", actionDetails: `Invoice uploaded for work order ${workOrder.workOrderNumber} (${req.files.length} file(s))`, buildingId: workOrder.building, performedBy: req.user._id, ipAddress: req.ip, userAgent: req.get("User-Agent") }).catch(() => {});
 
@@ -2552,6 +2597,9 @@ exports.vendorUploadInvoiceLater = async (req, res) => {
       workOrder: withVendorAttachmentAccess(req.user, workOrder, "workOrder"),
     });
   } catch (err) {
+    if (err.name === "DocumentNotFoundError") {
+      return sendError(res, STAFF_BILL_CONFLICT_MESSAGE, 409);
+    }
     return sendError(res, err.message || "Failed to upload invoice", 500);
   }
 };
