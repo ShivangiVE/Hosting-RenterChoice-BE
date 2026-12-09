@@ -6,6 +6,7 @@ const {
   ALL_ROLES,
   INTERNAL_ROLES,
   FORCE_RESET_TARGET_ROLES,
+  roleLabel,
 } = require("../../constants/roles");
 
 const MASTER_ADMIN_ROLE = "Admin";
@@ -250,7 +251,7 @@ async function resolveScopedForceResetScope(body, actor, org) {
   const notAllowed = roleList.filter((r) => !targetRoles.includes(r));
   if (notAllowed.length) {
     return scopeError(
-      `You can't reset these roles: ${notAllowed.join(", ")}. Allowed: ${targetRoles.join(", ")}`,
+      `You can't reset these roles: ${notAllowed.map(roleLabel).join(", ")}. Allowed: ${targetRoles.map(roleLabel).join(", ")}`,
     );
   }
 

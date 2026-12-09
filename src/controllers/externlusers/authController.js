@@ -164,7 +164,7 @@ async function claimInvitedOwner(
 const EXTERNAL_ROLES = ["Vendor", "Owner", "Tenant"];
 
 // Forgot/reset by OTP is shared by every portal (internal staff use the same screens)
-const { INTERNAL_ROLES } = require("../../constants/roles");
+const { INTERNAL_ROLES, roleLabel } = require("../../constants/roles");
 const PASSWORD_RESET_ROLES = [...EXTERNAL_ROLES, ...INTERNAL_ROLES];
 
 const generateToken = require("../../utils/generateToken");
@@ -594,7 +594,7 @@ exports.login = async (req, res, next) => {
     if (user.role !== role) {
       return sendError(
         res,
-        `Role mismatch. You are registered as ${user.role}. Please log in using the correct role.`,
+        `Role mismatch. You are registered as ${roleLabel(user.role)}. Please log in using the correct role.`,
         403,
       );
     }

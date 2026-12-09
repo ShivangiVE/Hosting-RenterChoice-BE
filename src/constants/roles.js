@@ -97,6 +97,25 @@ const FORCE_RESET_TARGET_ROLES = {
   OfficeAdmin: [...TEAM_ROLES],
 };
 
+// Display names only (emails, messages, audit text). Never compare or store
+// these: role values stay as they are. Roles not listed show their value.
+const ROLE_LABELS = {
+  BrokerageAdmin: "Brokerage Admin",
+  OfficeAdmin: "Team Admin",
+  BrokerageAccounts: "Brokerage Accounts",
+  BrokerageUser: "Brokerage User",
+  AccountsTeam: "Team Accounts",
+  RepairsTeam: "Repair User",
+  LeaseTeam: "Lease User",
+  MarketingTeam: "Marketing User",
+  LandlordsTeam: "Landlord User",
+  InspectionClerk: "Inspection Clerk",
+  InternalTeam: "Team User",
+};
+
+const roleLabel = (role) =>
+  Object.prototype.hasOwnProperty.call(ROLE_LABELS, role) ? ROLE_LABELS[role] : role;
+
 module.exports = {
   INTERNAL_TEAM,
   INTERNAL_TEAM_ROLES,
@@ -120,4 +139,6 @@ module.exports = {
   ADMIN_DELEGATION_ELIGIBLE_ROLES,
   FORCE_RESET_SCOPED_ADMIN_ROLES,
   FORCE_RESET_TARGET_ROLES,
+  ROLE_LABELS,
+  roleLabel,
 };

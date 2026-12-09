@@ -111,7 +111,7 @@ async function promoteActingAdmin({
     return fail(409, "This team member is already the Acting Admin");
   }
   if (!ADMIN_DELEGATION_ELIGIBLE_ROLES.includes(target.role)) {
-    return fail(409, "Only Internal Team members can be made Acting Admin");
+    return fail(409, "Only Team Users can be made Acting Admin");
   }
   if (
     target.isActive === false ||

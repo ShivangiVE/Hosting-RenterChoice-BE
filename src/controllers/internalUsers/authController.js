@@ -2,7 +2,7 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 const User = require("../../models/User");
 const { sendSuccess, sendError } = require("../../utils/response");
-const { INTERNAL_ROLES } = require("../../constants/roles");
+const { INTERNAL_ROLES, roleLabel } = require("../../constants/roles");
 
 // Generate JWT
 const generateToken = require("../../utils/generateToken");
@@ -76,7 +76,7 @@ exports.loginInternal = async (req, res, next) => {
       token,
     };
 
-    return sendSuccess(res, `You are logged in as ${user.role}`, userData);
+    return sendSuccess(res, `You are logged in as ${roleLabel(user.role)}`, userData);
   } catch (err) {
     next(err);
   }
