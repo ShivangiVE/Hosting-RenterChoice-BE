@@ -1,17 +1,16 @@
 const mongoose = require("mongoose");
 const Invoice = require("../../../models/Accounts/Invoice");
-const WorkOrder = require("../../../models/WorkOrder");
-const ServiceAgreement = require("../../../models/ServiceAgreement");
 const Category = require("../../../models/repairCategories");
 const { sendSuccess, sendError } = require("../../../utils/response");
+// Scope + record mapping shared with the Company Ledger (staff bills)
 const {
-  getWorkOrderScope,
-  getServiceAgreementScope,
-} = require("../../../utils/repairScope");
-const { BROKERAGE_ROLES } = require("../../../constants/roles");
-const {
-  brokerageParentScopes,
-} = require("../../../utils/invoiceBrokerageScope");
+  BUILDING_SELECT,
+  buildParentFilter,
+  loadBillFiles,
+  toBillRecord,
+  BILL_RECORD_SELECT,
+  COMPANY_POPULATE,
+} = require("../../../utils/billRecord");
 
 const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 15;
@@ -20,71 +19,6 @@ const MAX_LIMIT = 100;
 const ALLOWED_SORT_FIELDS = {
   amount: "confirmedData.amount",
   confirmedAt: "confirmedAt",
-};
-
-const getAddress = (building) => {
-  if (!building) return "—";
-
-  return (
-    building.formData?.address ||
-    building.formData?.fullAddress ||
-    building.buildingAbbreviation ||
-    "—"
-  );
-};
-
-const BUILDING_SELECT =
-  "buildingAbbreviation formData.address formData.fullAddress";
-
-// `type` of a Service Agreement row (WO rows keep their workOrderType)
-const SERVICE_AGREEMENT_TYPE = "Service Agreement";
-
-// Any invoice with a WO or SA parent (no team filter)
-const UNSCOPED_PARENT_FILTER = [
-  { workOrder: { $ne: null } },
-  { serviceAgreement: { $ne: null } },
-];
-
-// Scope fallback that matches no document (every doc has an _id)
-const MATCH_NOTHING = { _id: null };
-
-/** $or on invoices whose parent WO / SA matches the given filters */
-const parentIdsFilter = async (woFilter, saFilter) => {
-  const [woIds, saIds] = await Promise.all([
-    WorkOrder.find(woFilter).distinct("_id"),
-    ServiceAgreement.find(saFilter).distinct("_id"),
-  ]);
-  return [
-    { workOrder: { $in: woIds } },
-    { serviceAgreement: { $in: saIds } },
-  ];
-};
-
-/**
- * Invoice parent filter ($or) for the caller — the same scope
- * canAccessInvoice applies (parent WO / SA in scope; Admin unscoped).
- */
-const buildParentFilter = async (user) => {
-  // BrokerageAdmin / BrokerageAccounts / BrokerageUser → their own brokerage
-  // only; unresolvable brokerage (null) → nothing
-  if (BROKERAGE_ROLES.includes(user.role)) {
-    const scopes = await brokerageParentScopes(user);
-    return parentIdsFilter(
-      scopes?.wo ?? MATCH_NOTHING,
-      scopes?.sa ?? MATCH_NOTHING,
-    );
-  }
-
-  // Only Admin is unscoped (resolveTeamUserIds → null for Admin only)
-  if (user.role === "Admin") return UNSCOPED_PARENT_FILTER;
-
-  const [woScope, saScope] = await Promise.all([
-    getWorkOrderScope(user),
-    getServiceAgreementScope(user),
-  ]);
-
-  // A null scope for anyone else must never mean "everything"
-  return parentIdsFilter(woScope ?? MATCH_NOTHING, saScope ?? MATCH_NOTHING);
 };
 
 exports.getInternalTeamMoneyOut = async (req, res) => {
@@ -114,19 +48,8 @@ exports.getInternalTeamMoneyOut = async (req, res) => {
     // 1. Fetch invoices and total count
     const [invoices, total] = await Promise.all([
       Invoice.find(filter)
-        .select(
-          [
-            "workOrder",
-            "serviceAgreement",
-            "confirmedData",
-            "confirmedAt",
-            "fileUrl",
-            "originalFileName",
-            "mimeType",
-            "billNumber",
-            "extractedData.currency",
-          ].join(" "),
-        )
+        .select(BILL_RECORD_SELECT)
+        .populate(COMPANY_POPULATE)
         .populate({
           path: "workOrder",
           select: "workOrderNumber workOrderType category description building",
@@ -169,12 +92,15 @@ exports.getInternalTeamMoneyOut = async (req, res) => {
       ),
     ];
 
-    // 3. Fetch all required categories in ONE query
-    const categories = await Category.find({
-      _id: { $in: categoryIds },
-    })
-      .select("name")
-      .lean();
+    // 3. Fetch all required categories in ONE query (+ the bills' files)
+    const [categories, filesById] = await Promise.all([
+      Category.find({
+        _id: { $in: categoryIds },
+      })
+        .select("name")
+        .lean(),
+      loadBillFiles(invoices),
+    ]);
 
     // 4. Create fast lookup map:
     // categoryId -> categoryName
@@ -184,39 +110,9 @@ exports.getInternalTeamMoneyOut = async (req, res) => {
 
     // 5. Build frontend-ready records. SA rows fill the same fields:
     //    workOrderId / workOrderNumber / workOrderDescription = the SA's.
+    //    Parent deleted → no row.
     const records = invoices
-      .map((invoice) => {
-        const parent = parentOf(invoice);
-        if (!parent) return null; // parent WO / SA deleted
-        const isWorkOrder = Boolean(invoice.workOrder);
-
-        return {
-          _id: invoice._id,
-          workOrderId: parent._id,
-          workOrderNumber:
-            (isWorkOrder
-              ? parent.workOrderNumber
-              : parent.serviceAgreementNumber) || "—",
-          type: isWorkOrder
-            ? parent.workOrderType || "—"
-            : SERVICE_AGREEMENT_TYPE,
-          workOrderDescription: parent.description || "—",
-          address: getAddress(parent.building),
-          category:
-            categoryMap.get(String(parent.category)) ||
-            parent.category ||
-            "—",
-          comments: invoice.confirmedData?.comments || "",
-          amount: invoice.confirmedData?.amount ?? null,
-          currency: invoice.extractedData?.currency || "CAD",
-          invoiceNumber: invoice.confirmedData?.invoiceNumber || "—",
-          confirmedAt: invoice.confirmedAt,
-          fileUrl: invoice.fileUrl,
-          originalFileName: invoice.originalFileName,
-          mimeType: invoice.mimeType,
-          billNumber: invoice.billNumber || null,
-        };
-      })
+      .map((invoice) => toBillRecord(invoice, { categoryMap, filesById }))
       .filter(Boolean);
 
     return sendSuccess(

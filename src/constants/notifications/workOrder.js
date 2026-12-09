@@ -10,6 +10,8 @@ module.exports = {
     WORK_ORDER_RETURN_VISIT_ALERT: "WORK_ORDER_RETURN_VISIT_ALERT",
     WORK_ORDER_INVOICE_ACCOUNTS_ESCALATION:
       "WORK_ORDER_INVOICE_ACCOUNTS_ESCALATION",
+    // Vendor: staff created the bill for their work order / service agreement
+    STAFF_BILL_CREATED: "STAFF_BILL_CREATED",
   },
   events: {
     WORK_ORDER_ACCEPT_DECLINE_EXPIRED: {
@@ -68,7 +70,7 @@ module.exports = {
       label: "Invoice Updates",
       roles: ["Vendor"],
       mandatory: true,
-      types: ["INVOICE_UPLOAD_PENDING"],
+      types: ["INVOICE_UPLOAD_PENDING", "STAFF_BILL_CREATED"],
     },
   },
 };
