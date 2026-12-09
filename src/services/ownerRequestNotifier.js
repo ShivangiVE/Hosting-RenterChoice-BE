@@ -1,6 +1,7 @@
 const Building = require("../models/Building");
 const User = require("../models/User");
 const resolveTeamUserIds = require("../utils/resolveTeamUserIds");
+const { findCreatorForTeamScope } = require("../utils/teamAnchor");
 const { createNotification } = require("./notificationService");
 const { OWNER_REQUEST_REVIEWER_ROLES } = require("../constants/roles");
 
@@ -9,11 +10,11 @@ async function findOwnerRequestReviewers(buildingId) {
     .select("createdBy")
     .lean();
 
-  const creator = building?.createdBy
-    ? await User.findById(building.createdBy)
-        .select("_id role team createdBy managedBy")
-        .lean()
-    : null;
+  // Deleted primary Team Admin → stand-in, so additional admins still count
+  const creator = await findCreatorForTeamScope(
+    building?.createdBy,
+    "_id role team createdBy managedBy",
+  );
 
   // null = Admin-created building (no team limit)
   const teamUserIds = creator ? await resolveTeamUserIds(creator) : null;

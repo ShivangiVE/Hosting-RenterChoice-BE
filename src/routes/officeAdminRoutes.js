@@ -11,8 +11,18 @@ const {
   getInternalUserDetail,
   updateInternalUser,
   resendInternalUserInvite,
+  promoteTeamAdmin,
+  demoteTeamAdmin,
 } = require("../controllers/officeAdmin/officeAdminController");
 const { INTERNAL_ROLES, TEAM_MANAGER_ROLES } = require("../constants/roles");
+const { createUserLimiter } = require("../middleware/userRateLimiter");
+
+// Promote / remove Acting Admin: password re-auth inside → per-user cap
+const adminDelegationLimiter = createUserLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: "Too many admin access changes. Please try again later.",
+});
 
 // Allow both Admin and OfficeAdmin
 router.use(protect, authorize(...INTERNAL_ROLES));
@@ -54,6 +64,21 @@ router.delete(
   "/internal-users/:id",
   authorize(...TEAM_MANAGER_ROLES),
   deleteInternalUser,
+);
+
+// Temporary Team Admin cover ("Acting Admin") — original Team Admin only
+// (Acting Admin / Login As rejected in the controller)
+router.post(
+  "/internal-users/:id/promote-admin",
+  authorize("OfficeAdmin"),
+  adminDelegationLimiter,
+  promoteTeamAdmin,
+);
+router.post(
+  "/internal-users/:id/demote-admin",
+  authorize("OfficeAdmin"),
+  adminDelegationLimiter,
+  demoteTeamAdmin,
 );
 
 // Update internal user role

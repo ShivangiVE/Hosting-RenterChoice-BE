@@ -6,6 +6,7 @@ const AuditService = require("../../services/auditService");
 const { sendSuccess, sendError } = require("../../utils/response");
 const { scrubSensitive } = require("../../utils/maskEmail");
 const { isPendingInvite } = require("../../utils/forceReset/scope");
+const { roleLabel } = require("../../constants/roles");
 const {
   checkCurrentPassword,
 } = require("../../utils/forceReset/checkCurrentPassword");
@@ -270,8 +271,8 @@ async function respondSendResetLink(req, res, { targetFilter = {}, actorLabel })
     entityId: user._id,
     action: force ? "force_reset_user" : "reset_link_sent",
     actionDetails: force
-      ? `${actorLabel} forced a password reset for this ${user.role}`
-      : `${actorLabel} sent a password reset link to this ${user.role}`,
+      ? `${actorLabel} forced a password reset for this ${roleLabel(user.role)}`
+      : `${actorLabel} sent a password reset link to this ${roleLabel(user.role)}`,
     changes: [{ field: "emailQueued", newValue: result.emailQueued }],
     performedBy: req.user._id,
     ipAddress: req.ip,

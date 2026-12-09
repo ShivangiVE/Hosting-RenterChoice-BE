@@ -19,7 +19,19 @@ const bcrypt = require("bcryptjs");
 const AuditService = require("../../services/auditService");
 const UserStatusLog = require("../../models/UserStatusLog");
 const endUserSessions = require("../../utils/endUserSessions");
-const { withInvitePending } = require("../../utils/userInvite");
+const {
+  withInvitePending,
+  isInvitePending,
+} = require("../../utils/userInvite");
+const {
+  actingAdminFilter,
+  additionalAdminFilter,
+} = require("../../utils/teamAnchor");
+const {
+  promoteActingAdmin,
+  demoteActingAdmin,
+  fail,
+} = require("../../services/adminDelegationService");
 const { INACTIVE_EMAIL_MESSAGE } = require("../../utils/createUserAccount");
 
 // ── Rules ──────────────────────────────────────────────────────────────────
@@ -195,6 +207,134 @@ function parseBusinessInfo(body, teamType) {
   return { errors, data };
 }
 
+// One Team Admin block of the form (Name, Email, User Signature Line)
+const parseAdminInput = (input) => ({
+  name: str(input?.name, 120),
+  email: str(input?.email, 254).toLowerCase(),
+  signatureLine: str(input?.signatureLine, 500),
+});
+
+// ── Additional Team Admins (Create Team / Edit Team) ──────────────────────
+// Expansion teams only. Each is an OfficeAdmin with createdBy = teamAdminOf =
+// the primary Team Admin (Team.admin), so every team scope (teamAnchor,
+// resolveTeamUserIds) gives them the primary's team. Edit Team only adds:
+// existing admins are never changed or removed through it.
+const MAX_TEAM_ADMINS = 5; // per team, incl. the primary and deactivated ones
+
+// body.additionalAdmins → { errors, admins }. Absent / null / [] → no admins.
+// takenEmails: emails already used in this request (the primary's on create).
+function parseAdditionalAdmins(input, takenEmails = []) {
+  if (input === undefined || input === null) return { errors: [], admins: [] };
+  if (!Array.isArray(input)) {
+    return { errors: ["Additional Team Admins must be a list"], admins: [] };
+  }
+  if (input.length > MAX_TEAM_ADMINS - 1) {
+    return {
+      errors: [`A team can have at most ${MAX_TEAM_ADMINS} Team Admins`],
+      admins: [],
+    };
+  }
+
+  const errors = [];
+  const seen = new Set(takenEmails.filter(Boolean));
+  const admins = input.map((raw, i) => {
+    const label = `Team Admin ${i + 2}`; // the primary is Team Admin 1
+    const admin = parseAdminInput(raw && typeof raw === "object" ? raw : {});
+    if (!admin.name) errors.push(`${label}: Name is required`);
+    if (!EMAIL.test(admin.email)) {
+      errors.push(`${label}: Email address is invalid`);
+    } else if (seen.has(admin.email)) {
+      errors.push(`${label}: Email address is used more than once`);
+    }
+    seen.add(admin.email);
+    if (!admin.signatureLine) errors.push(`${label}: Signature Line is required`);
+    return admin;
+  });
+  return { errors, admins };
+}
+
+// One lookup for all new admin emails → { status, message, code? } | null
+async function findTakenAdminEmail(admins) {
+  if (!admins.length) return null;
+  const taken = await User.find({ email: { $in: admins.map((a) => a.email) } })
+    .select("email isActive")
+    .lean();
+  if (!taken.length) return null;
+  const inactive = taken.find((u) => u.isActive === false);
+  if (inactive) {
+    return {
+      status: 409,
+      message: `${inactive.email}: ${INACTIVE_EMAIL_MESSAGE}`,
+      code: "EMAIL_INACTIVE_USER",
+    };
+  }
+  return {
+    status: 409,
+    message: `A user with this email already exists: ${taken[0].email}`,
+  };
+}
+
+// New additional Team Admin documents (not saved). Built inside the
+// transaction callback, so a retry starts clean.
+const buildAdditionalAdmins = ({ admins, team, primaryId, managedBy }) =>
+  admins.map((admin) => {
+    const invite = createInviteToken();
+    const user = new User({
+      preferredName: admin.name,
+      fullName: admin.name,
+      email: admin.email,
+      password: createUnusablePassword(),
+      role: "OfficeAdmin",
+      team: team._id,
+      emailSignature: admin.signatureLine,
+      timeZone:
+        TIME_ZONE_TO_IANA[normalizeTimeZone(team.timeZone)] ||
+        TIME_ZONE_TO_IANA[DEFAULT_TIME_ZONE],
+      createdBy: primaryId, // team members' anchor: same team data
+      teamAdminOf: primaryId, // only ever set here
+      ...(managedBy && { managedBy }),
+      inviteTokenHash: invite.tokenHash,
+      inviteExpires: invite.expiresAt,
+    });
+    return { user, token: invite.token };
+  });
+
+// After commit: one invite email each. A failed email never undoes the save.
+const sendAdditionalAdminInvites = (created, team) =>
+  Promise.all(
+    created.map(async ({ user, token }) => ({
+      _id: user._id,
+      email: user.email,
+      role: user.role,
+      inviteEmailSent: await trySendInvite({ user, team, token }),
+    })),
+  );
+
+const additionalInviteNote = (sent) => {
+  const failed = sent.filter((a) => !a.inviteEmailSent).map((a) => a.email);
+  return failed.length
+    ? `The invitation email could not be sent to ${failed.join(", ")}. Use "Resend invite".`
+    : `An invitation email was sent to each new Team Admin.`;
+};
+
+// The primary is a real Team Admin: OfficeAdmin, not an Acting or additional
+// one (a deactivated account is fine)
+const isValidPrimaryTeamAdmin = (adminId, session = null) =>
+  adminId
+    ? User.findOne({
+        _id: adminId,
+        role: "OfficeAdmin",
+        "adminDelegation.teamAdminId": { $exists: false },
+        teamAdminOf: { $exists: false },
+      })
+        .select("_id")
+        .session(session)
+        .lean()
+    : null;
+
+const adminAddError = (status, message) =>
+  Object.assign(new Error(message), { adminAddStatus: status });
+
 function validateCreatePayload(body) {
   const teamType = str(body.teamType, 20).toLowerCase();
 
@@ -212,11 +352,7 @@ function validateCreatePayload(body) {
     ...info,
   };
 
-  const admin = {
-    name: str(body.admin?.name, 120),
-    email: str(body.admin?.email, 254).toLowerCase(),
-    signatureLine: str(body.admin?.signatureLine, 500),
-  };
+  const admin = parseAdminInput(body.admin);
 
   if (
     teamType === "expansion" &&
@@ -240,6 +376,15 @@ exports.createTeam = async (req, res) => {
 
   const { errors, data, admin } = validateCreatePayload(scope.body);
 
+  // Optional additional Team Admins (teams only). Absent → same as before.
+  const extra = parseAdditionalAdmins(scope.body.additionalAdmins, [
+    admin?.email,
+  ]);
+  errors.push(...extra.errors);
+  if (extra.admins.length && data?.teamType === "franchise") {
+    errors.push("Additional Team Admins can only be added to teams");
+  }
+
   // Banking is optional, but all-or-nothing once any bank field is filled.
   // Independent lookups run together; responses keep the same order below.
   const [banking, emailTaken] = await Promise.all([
@@ -257,6 +402,15 @@ exports.createTeam = async (req, res) => {
   if (emailTaken) {
     return sendError(res, "A user with this email already exists", 409);
   }
+  const extraTaken = await findTakenAdminEmail(extra.admins);
+  if (extraTaken) {
+    return sendError(
+      res,
+      extraTaken.message,
+      extraTaken.status,
+      extraTaken.code && { code: extraTaken.code },
+    );
+  }
 
   const { adminRole } = TEAM_TYPE_CONFIG[data.teamType];
   const invite = createInviteToken();
@@ -264,6 +418,7 @@ exports.createTeam = async (req, res) => {
 
   let team;
   let user;
+  let created = []; // additional Team Admins + their invite tokens
   try {
     await session.withTransaction(async () => {
       // Unique ID is allocated inside the transaction: it is only "used"
@@ -306,8 +461,17 @@ exports.createTeam = async (req, res) => {
         if (parent?.admin) user.managedBy = parent.admin;
       }
 
+      // Same team data as the primary (all saved, or none)
+      created = buildAdditionalAdmins({
+        admins: extra.admins,
+        team,
+        primaryId: user._id,
+        managedBy: user.managedBy,
+      });
+
       await team.save({ session });
       await user.save({ session });
+      for (const c of created) await c.user.save({ session });
     });
   } catch (err) {
     if (err?.code === 11000) {
@@ -339,12 +503,17 @@ exports.createTeam = async (req, res) => {
     team,
     token: invite.token,
   });
+  const additionalAdmins = await sendAdditionalAdminInvites(created, team);
+
+  const message = inviteEmailSent
+    ? `${TEAM_TYPE_CONFIG[team.teamType].label} created. An invitation email was sent to ${user.email}.`
+    : `${TEAM_TYPE_CONFIG[team.teamType].label} created, but the invitation email could not be sent. Use "Resend invite".`;
 
   return sendSuccess(
     res,
-    inviteEmailSent
-      ? `${TEAM_TYPE_CONFIG[team.teamType].label} created. An invitation email was sent to ${user.email}.`
-      : `${TEAM_TYPE_CONFIG[team.teamType].label} created, but the invitation email could not be sent. Use "Resend invite".`,
+    additionalAdmins.length
+      ? `${message} ${additionalInviteNote(additionalAdmins)}`
+      : message,
     {
       team: {
         _id: team._id,
@@ -355,6 +524,8 @@ exports.createTeam = async (req, res) => {
       },
       admin: { _id: user._id, email: user.email, role: user.role },
       inviteEmailSent,
+      // Additive: only when additional Team Admins were created
+      ...(additionalAdmins.length && { additionalAdmins }),
     },
   );
 };
@@ -397,7 +568,25 @@ exports.resendTeamAdminInvite = async (req, res) => {
       if (!ownsTeam) return sendError(res, "Team not found", 404);
     }
 
-    const user = await User.findById(team.admin);
+    // Optional userId: an additional Team Admin of this team (absent → the
+    // primary Team Admin, as before)
+    const { userId } = req.body || {};
+    if (
+      userId !== undefined &&
+      (typeof userId !== "string" || !mongoose.isValidObjectId(userId))
+    ) {
+      return sendError(res, "Invalid user id", 400);
+    }
+    const user =
+      userId === undefined || String(userId) === String(team.admin)
+        ? await User.findById(team.admin)
+        : team.teamType === "expansion"
+          ? await User.findOne({
+              _id: userId,
+              ...additionalAdminFilter(),
+              team: team._id,
+            })
+          : null;
     if (!user) return sendError(res, "Team admin not found", 404);
     if (user.inviteAcceptedAt) {
       return sendError(res, "This admin has already set their password", 400);
@@ -458,6 +647,19 @@ function loadBrokerageStaff(brokerage) {
     .then((rows) => rows.map((row) => withInvitePending(row)));
 }
 
+// Member row: invite fields never sent; invitePending only when true, so
+// existing rows stay byte-identical
+const toMemberRow = ({ inviteTokenHash, inviteAcceptedAt, ...row }) =>
+  isInvitePending({ inviteTokenHash, inviteAcceptedAt })
+    ? { ...row, invitePending: true }
+    : row;
+
+// Acting Admin under its team: role it returns to + since when (no ids)
+const toActingAdminRow = ({ adminDelegation: d, ...row }) => ({
+  ...row,
+  adminDelegation: { previousRole: d.previousRole, grantedAt: d.grantedAt },
+});
+
 async function loadBrokerageStructure(brokerageId) {
   const brokerage = await Team.findOne({
     _id: brokerageId,
@@ -468,11 +670,12 @@ async function loadBrokerageStructure(brokerageId) {
     .lean();
   if (!brokerage) return null;
 
-  const [expansions, staff] = await Promise.all([
-    Team.find({
-      teamType: "expansion",
-      parentBrokerage: brokerage._id,
-    })
+  const expansionFilter = {
+    teamType: "expansion",
+    parentBrokerage: brokerage._id,
+  };
+  const [expansions, staff, storedAdmins] = await Promise.all([
+    Team.find(expansionFilter)
       .select("businessLegalName companyCity status admin createdAt")
       .populate(
         "admin",
@@ -481,24 +684,63 @@ async function loadBrokerageStructure(brokerageId) {
       .sort({ businessLegalName: 1 })
       .lean(),
     loadBrokerageStaff(brokerage),
+    // Stored Team.admin ids (not the populated docs): an Acting Admin still
+    // shows when the original Team Admin account was deleted
+    Team.find(expansionFilter).select("admin").lean(),
   ]);
 
   const teamIds = expansions.map((t) => t._id);
   const adminIds = expansions.map((t) => t.admin?._id).filter(Boolean);
+  const storedAdminIds = storedAdmins.map((t) => t.admin).filter(Boolean);
 
-  const members = await User.find({
-    role: { $in: OFFICE_MEMBER_ROLES },
-    $or: [
-      { team: { $in: teamIds } },
-      {
-        createdBy: { $in: adminIds },
-        $or: [{ team: null }, { team: { $exists: false } }],
-      },
-    ],
-  })
-    .select("preferredName email role isActive isLPM createdBy")
-    .sort({ preferredName: 1 })
-    .lean();
+  const [members, actingAdmins, coAdmins] = await Promise.all([
+    User.find({
+      role: { $in: OFFICE_MEMBER_ROLES },
+      $or: [
+        { team: { $in: teamIds } },
+        {
+          createdBy: { $in: adminIds },
+          $or: [{ team: null }, { team: { $exists: false } }],
+        },
+      ],
+    })
+      .select(
+        "preferredName email role isActive isLPM createdBy inviteAcceptedAt +inviteTokenHash",
+      )
+      .sort({ preferredName: 1 })
+      .lean()
+      .then((rows) => rows.map(toMemberRow)),
+    storedAdminIds.length
+      ? User.find(actingAdminFilter({ $in: storedAdminIds }))
+          .select("preferredName email role isActive isLPM adminDelegation")
+          .lean()
+      : [],
+    // Additional Team Admins, by their own `team`
+    teamIds.length
+      ? User.find({ ...additionalAdminFilter(), team: { $in: teamIds } })
+          .select(
+            "preferredName email isActive role isLPM team inviteAcceptedAt +inviteTokenHash",
+          )
+          .sort({ createdAt: 1 })
+          .lean()
+      : [],
+  ]);
+
+  const coAdminsByTeam = new Map();
+  coAdmins.forEach(({ team, ...u }) => {
+    const k = String(team);
+    coAdminsByTeam.set(k, [...(coAdminsByTeam.get(k) || []), withInvitePending(u)]);
+  });
+
+  const actingByTeam = new Map();
+  storedAdmins.forEach((t) => {
+    const acting = t.admin
+      ? actingAdmins.find(
+          (u) => String(u.adminDelegation.teamAdminId) === String(t.admin),
+        )
+      : null;
+    if (acting) actingByTeam.set(String(t._id), toActingAdminRow(acting));
+  });
 
   const teamIdByAdmin = new Map(
     expansions
@@ -521,6 +763,15 @@ async function loadBrokerageStructure(brokerageId) {
       // invitePending added; the invite fields themselves are not sent
       admin: t.admin ? withInvitePending(t.admin) : t.admin,
       members: membersByTeam.get(String(t._id)) || [],
+      // Additive: only on teams that have an Acting Admin
+      ...(actingByTeam.has(String(t._id)) && {
+        actingAdmin: actingByTeam.get(String(t._id)),
+      }),
+      // Additive: only on teams with additional Team Admins (same row shape
+      // as `admin`, incl. invitePending)
+      ...(coAdminsByTeam.has(String(t._id)) && {
+        coAdmins: coAdminsByTeam.get(String(t._id)),
+      }),
     })),
   };
 }
@@ -534,7 +785,10 @@ exports.getBrokerageStructure = async (req, res) => {
   try {
     const structure = await loadBrokerageStructure(id);
     if (!structure) return sendError(res, "Brokerage not found", 404);
-    return sendSuccess(res, "Brokerage structure fetched", structure);
+    return sendSuccess(res, "Brokerage structure fetched", {
+      ...structure,
+      canManageAdminAccess: !req.isImpersonated,
+    });
   } catch (err) {
     console.error("getBrokerageStructure failed:", err);
     return sendError(res, "Failed to load brokerage teams", 500);
@@ -548,10 +802,109 @@ exports.getMyBrokerageStructure = async (req, res) => {
 
     const structure = await loadBrokerageStructure(brokerage._id);
     if (!structure) return sendError(res, NOT_LINKED_MESSAGE, 404);
-    return sendSuccess(res, "Brokerage structure fetched", structure);
+    return sendSuccess(res, "Brokerage structure fetched", {
+      ...structure,
+      canManageAdminAccess: !req.isImpersonated,
+    });
   } catch (err) {
     console.error("getMyBrokerageStructure failed:", err);
     return sendError(res, "Failed to load your teams", 500);
+  }
+};
+
+// ── Acting Team Admin from Office Locations / Team Management ─────────────
+// Master Admin → any team; Brokerage Admin → teams under its own brokerage
+// (editScopeFilter, otherwise 404). The rules themselves live in
+// services/adminDelegationService (shared with My Team).
+// teamAdminId = the team's original Team Admin, never the performer.
+const ACTING_ADMIN_ROW_FIELDS =
+  "preferredName email role isActive isLPM adminDelegation";
+
+const TEAM_NOT_FOUND = "Team not found";
+
+const checkTeamId = async (req) =>
+  mongoose.isValidObjectId(req.params.id)
+    ? null
+    : { status: 400, message: "Invalid team id" };
+
+async function findScopedTeam(req) {
+  const scope = await editScopeFilter(req.user, req.params.id);
+  if (!scope) return null;
+  return Team.findOne({ ...scope, teamType: "expansion" })
+    .select("admin status")
+    .lean();
+}
+
+// Body userId must be a string id — never an object (no operator injection)
+const bodyUserId = (req) =>
+  typeof req.body?.userId === "string" ? req.body.userId : "";
+
+const sendDelegationError = (res, e) =>
+  sendError(res, e.message, e.status, e.code && { code: e.code });
+
+// POST /api/teams/:id/acting-admin  { userId, password }
+exports.promoteTeamActingAdmin = async (req, res) => {
+  try {
+    const result = await promoteActingAdmin({
+      req,
+      targetId: bodyUserId(req),
+      actorCheck: checkTeamId,
+      fields: ACTING_ADMIN_ROW_FIELDS,
+      alreadyHasMessage:
+        "This team already has an Acting Admin. Remove them first.",
+      resolveTeamAdminId: async () => {
+        const team = await findScopedTeam(req);
+        if (!team) return fail(404, TEAM_NOT_FOUND);
+        if (team.status !== "Active") {
+          return fail(409, "This team is deactivated");
+        }
+        // Must be an original Team Admin (a deactivated account is fine)
+        const hasTeamAdmin =
+          team.admin &&
+          (await User.exists({
+            _id: team.admin,
+            role: "OfficeAdmin",
+            "adminDelegation.teamAdminId": { $exists: false },
+          }));
+        if (!hasTeamAdmin) return fail(409, "This team has no Team Admin");
+        return { teamAdminId: team.admin };
+      },
+    });
+    if (result.error) return sendDelegationError(res, result.error);
+
+    return sendSuccess(res, "Team member is now the Acting Admin", {
+      actingAdmin: toActingAdminRow(result.user.toObject()),
+    });
+  } catch (err) {
+    console.error("promoteTeamActingAdmin error:", err?.name);
+    return sendError(res, "Failed to promote team member", 500);
+  }
+};
+
+// POST /api/teams/:id/acting-admin/remove  { userId, password }
+// Works whoever granted it, and even if Team.admin was deleted / deactivated:
+// only the scoped team and a matching Acting Admin are required.
+exports.removeTeamActingAdmin = async (req, res) => {
+  try {
+    const result = await demoteActingAdmin({
+      req,
+      targetId: bodyUserId(req),
+      actorCheck: checkTeamId,
+      fields: ACTING_ADMIN_ROW_FIELDS,
+      resolveTeamAdminId: async () => {
+        const team = await findScopedTeam(req);
+        if (!team) return fail(404, TEAM_NOT_FOUND);
+        return { teamAdminId: team.admin || null };
+      },
+    });
+    if (result.error) return sendDelegationError(res, result.error);
+
+    return sendSuccess(res, "Acting Admin access removed", {
+      actingAdmin: null,
+    });
+  } catch (err) {
+    console.error("removeTeamActingAdmin error:", err?.name);
+    return sendError(res, "Failed to remove Acting Admin", 500);
   }
 };
 
@@ -671,7 +1024,28 @@ async function loadTeamForEdit(filter) {
     .populate("parentBrokerage", "businessLegalName")
     .populate("admin", "preferredName email emailSignature inviteAcceptedAt")
     .lean();
-  return team ? toEditDTO(team) : null;
+  if (!team) return null;
+
+  const dto = toEditDTO(team);
+  if (team.teamType !== "expansion") return dto;
+  // Additive: the team's additional Team Admins (read-only), only when any
+  const extra = await User.find({ ...additionalAdminFilter(), team: team._id })
+    .select("preferredName email emailSignature isActive inviteAcceptedAt")
+    .sort({ createdAt: 1 })
+    .lean();
+  return extra.length
+    ? {
+        ...dto,
+        additionalAdmins: extra.map((u) => ({
+          _id: u._id,
+          preferredName: u.preferredName || "",
+          email: u.email || "",
+          emailSignature: u.emailSignature || "",
+          isActive: u.isActive !== false,
+          inviteAccepted: Boolean(u.inviteAcceptedAt),
+        })),
+      }
+    : dto;
 }
 
 // Banking on edit:
@@ -746,6 +1120,110 @@ exports.getTeamForEdit = async (req, res) => {
   }
 };
 
+// Edit Team with new Team Admins: the business changes and the new admins
+// are saved in ONE transaction (all or nothing), then each gets an invite.
+// The 5-admin limit holds under concurrent requests: the count is followed by
+// a compare-and-swap on Team.adminsVersion, so a parallel add either makes
+// this one retry (MongoDB write conflict → withTransaction re-runs it) or fail
+// with 409.
+async function saveTeamWithNewAdmins(res, { team, label, admins }) {
+  const primaryId = team.admin;
+
+  // Cheap checks before the transaction (repeated inside it)
+  if (team.status !== "Active") {
+    return sendError(res, "This team is deactivated", 409);
+  }
+  if (!(await isValidPrimaryTeamAdmin(primaryId))) {
+    return sendError(res, "This team has no Team Admin", 409);
+  }
+  const taken = await findTakenAdminEmail(admins);
+  if (taken) {
+    return sendError(res, taken.message, taken.status, taken.code && { code: taken.code });
+  }
+
+  const parent = await Team.findById(team.parentBrokerage).select("admin").lean();
+  const session = await mongoose.startSession();
+  let created = [];
+  try {
+    await session.withTransaction(async () => {
+      const fresh = await Team.findOne({ _id: team._id })
+        .select("status admin +adminsVersion")
+        .session(session)
+        .lean();
+      if (fresh?.status !== "Active") {
+        throw adminAddError(409, "This team is deactivated");
+      }
+      if (
+        String(fresh.admin) !== String(primaryId) ||
+        !(await isValidPrimaryTeamAdmin(primaryId, session))
+      ) {
+        throw adminAddError(409, "This team has no Team Admin");
+      }
+
+      // Primary + existing additional admins (deactivated ones count too)
+      const existing = await User.countDocuments(
+        { teamAdminOf: primaryId },
+        { session },
+      );
+      if (1 + existing + admins.length > MAX_TEAM_ADMINS) {
+        throw adminAddError(
+          409,
+          `A team can have at most ${MAX_TEAM_ADMINS} Team Admins, including deactivated ones. This team has ${1 + existing}.`,
+        );
+      }
+
+      const locked = await Team.findOneAndUpdate(
+        {
+          _id: team._id,
+          status: "Active",
+          admin: primaryId,
+          adminsVersion: fresh.adminsVersion ?? null,
+        },
+        { $inc: { adminsVersion: 1 } },
+        { session, timestamps: false, new: true },
+      )
+        .select("_id")
+        .lean();
+      if (!locked) {
+        throw adminAddError(
+          409,
+          "The Team Admins of this team were changed by someone else. Reload the page and try again.",
+        );
+      }
+
+      created = buildAdditionalAdmins({
+        admins,
+        team,
+        primaryId,
+        managedBy: parent?.admin,
+      });
+      if (team.isModified()) await team.save({ session });
+      for (const c of created) await c.user.save({ session });
+    });
+  } catch (err) {
+    if (err?.adminAddStatus) return sendError(res, err.message, err.adminAddStatus);
+    if (err?.code === 11000) {
+      const field = Object.keys(err.keyPattern || {})[0];
+      return sendError(
+        res,
+        field === "email" ? "A user with this email already exists" : "Duplicate value",
+        409,
+      );
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+
+  const additionalAdmins = await sendAdditionalAdminInvites(created, team);
+  const updated = await loadTeamForEdit({ _id: team._id });
+  return sendSuccess(
+    res,
+    `${label} updated. ${additionalInviteNote(additionalAdmins)}`,
+    { team: updated, additionalAdmins },
+  );
+}
+
 // PATCH /api/teams/:id  (Master Admin, Brokerage Admin)
 exports.updateTeam = async (req, res) => {
   try {
@@ -773,10 +1251,21 @@ exports.updateTeam = async (req, res) => {
     const { errors, data } = parseBusinessInfo(body, team.teamType);
     const banking = await resolveBankingUpdate(body.banking, team);
     errors.push(...banking.errors);
+
+    // Optional: add Team Admins (teams only). Absent / [] → same as before.
+    const extra = parseAdditionalAdmins(body.additionalAdmins);
+    errors.push(...extra.errors);
+    if (extra.admins.length && team.teamType !== "expansion") {
+      errors.push("Additional Team Admins can only be added to teams");
+    }
     if (errors.length) return sendError(res, errors.join(", "), 400);
 
     team.set({ ...data, anniversaryDate: data.anniversaryDate || null });
     applyBankingUpdate(team, banking, req.user._id);
+
+    if (extra.admins.length) {
+      return await saveTeamWithNewAdmins(res, { team, label, admins: extra.admins });
+    }
 
     const changed = team.isModified();
     if (changed) await team.save();

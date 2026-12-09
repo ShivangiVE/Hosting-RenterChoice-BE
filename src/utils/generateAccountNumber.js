@@ -51,6 +51,15 @@ const generateAccountNumber = async ({
   }
 };
 
+// Next bill number ("Bill #N") — shared by vendor invoices and staff bills
+const generateBillNumber = () =>
+  generateAccountNumber({
+    counterId: "invoiceBill",
+    startFrom: 0,
+    prefix: "Bill #",
+    pad: false,
+  });
+
 // Generate Bill Number for Invoice if missing
 const assignBillNumberIfMissing = async (invoiceId) => {
   const invoice = await Invoice.findById(invoiceId).select("billNumber status");
@@ -63,16 +72,15 @@ const assignBillNumberIfMissing = async (invoiceId) => {
   }
 
   if (!invoice.billNumber) {
-    invoice.billNumber = await generateAccountNumber({
-      counterId: "invoiceBill",
-      startFrom: 0,
-      prefix: "Bill #",
-      pad: false,
-    });
+    invoice.billNumber = await generateBillNumber();
     await invoice.save();
   }
 
   return invoice.billNumber;
 };
 
-module.exports = { generateAccountNumber, assignBillNumberIfMissing };
+module.exports = {
+  generateAccountNumber,
+  generateBillNumber,
+  assignBillNumberIfMissing,
+};

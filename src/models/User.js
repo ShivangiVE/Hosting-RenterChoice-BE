@@ -156,6 +156,41 @@ const userSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Temporary Team Admin cover ("Acting Admin"). Absent = not delegated.
+    // teamAdminId (the original Team Admin) drives team scoping; grantedBy is
+    // audit only. Demote restores previousRole and removes this field.
+    adminDelegation: {
+      type: new mongoose.Schema(
+        {
+          teamAdminId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true,
+          },
+          previousRole: { type: String, enum: TEAM_ROLES, required: true },
+          grantedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true,
+          },
+          grantedAt: { type: Date, required: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+
+    // Additional Team Admin: the team's primary Team Admin (Team.admin), the
+    // anchor for team scoping. Absent = not an additional admin. Set only when
+    // the account is created by Create Team / Edit Team (teamController);
+    // immutable, so no update can set, change or clear it later.
+    teamAdminOf: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      immutable: true,
+      default: undefined,
+    },
+
     // One-time "set your password" invite (only a SHA-256 hash is stored)
     inviteTokenHash: { type: String, index: true, select: false },
     inviteExpires: { type: Date, select: false },
@@ -225,6 +260,21 @@ userSchema.index({ createdBy: 1, role: 1, createdAt: -1 });
 userSchema.index(
   { createdBy: 1, isLPM: 1 },
   { partialFilterExpression: { isLPM: true } },
+);
+
+// Additional Team Admins of a team (index only holds additional admins)
+userSchema.index(
+  { teamAdminOf: 1 },
+  { partialFilterExpression: { teamAdminOf: { $exists: true } } },
+);
+
+// One Acting Admin per team (index only holds acting admins)
+userSchema.index(
+  { "adminDelegation.teamAdminId": 1 },
+  {
+    unique: true,
+    partialFilterExpression: { "adminDelegation.teamAdminId": { $exists: true } },
+  },
 );
 
 module.exports = mongoose.model("User", userSchema);

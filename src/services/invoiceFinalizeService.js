@@ -4,8 +4,29 @@ const NoteCategory = require("../models/Notes&Documents/NoteCategory");
 const Invoice = require("../models/Accounts/Invoice");
 const { getFileType } = require("../utils/fileType");
 const { resolveCompanyId } = require("../utils/companyScope");
+const {
+  workOrderHasStaffBill,
+  staffBillConflict,
+} = require("../utils/staffBill");
 
-exports.finalizeInvoice = async (workOrder, invoiceId, userId) => {
+// Invoice id / ownership rejections (callers map statusCode; code below)
+const INVOICE_FINALIZE_REJECTED = "INVOICE_FINALIZE_REJECTED";
+const finalizeRejected = (statusCode, message) =>
+  Object.assign(new Error(message), {
+    statusCode,
+    code: INVOICE_FINALIZE_REJECTED,
+  });
+exports.INVOICE_FINALIZE_REJECTED = INVOICE_FINALIZE_REJECTED;
+
+/**
+ * vendorId: the vendor the invoice must belong to (the calling vendor).
+ * The invoice must also belong to this work order; anything else → 404
+ * "Invoice not found" (nothing about other invoices is revealed).
+ */
+exports.finalizeInvoice = async (workOrder, invoiceId, userId, vendorId) => {
+  if (typeof invoiceId !== "string" || !mongoose.isValidObjectId(invoiceId)) {
+    throw finalizeRejected(400, "Invalid invoice id");
+  }
   const session = await mongoose.startSession();
   const companyId = await resolveCompanyId({
     entity: workOrder,
@@ -16,8 +37,18 @@ exports.finalizeInvoice = async (workOrder, invoiceId, userId) => {
     let document;
 
     await session.withTransaction(async () => {
-      const invoice = await Invoice.findById(invoiceId).session(session);
-      if (!invoice) throw new Error("Invoice not found");
+      // Staff already billed (and closed) this work order → never overwrite
+      if (await workOrderHasStaffBill(workOrder._id, session)) {
+        throw staffBillConflict();
+      }
+
+      // Same work order AND same vendor, read inside the transaction
+      const invoice = await Invoice.findOne({
+        _id: invoiceId,
+        workOrder: workOrder._id,
+        vendor: vendorId,
+      }).session(session);
+      if (!vendorId || !invoice) throw finalizeRejected(404, "Invoice not found");
       if (invoice.status !== "confirmed") {
         throw new Error(
           "Invoice must be confirmed before completing the work order",

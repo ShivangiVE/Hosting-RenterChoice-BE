@@ -1,5 +1,10 @@
 const mongoose = require("mongoose");
 
+// File fields: required unless this is a staff bill (staff may record a bill without a file)
+function fileRequired() {
+  return this.source !== "staff";
+}
+
 const invoiceSchema = new mongoose.Schema(
   {
     workOrder: {
@@ -24,10 +29,11 @@ const invoiceSchema = new mongoose.Schema(
       required: true,
     },
 
-    fileUrl: { type: String, required: true },
-    originalFileName: { type: String, required: true },
-    mimeType: { type: String, required: true },
-    fileSize: { type: Number, required: true },
+    // Required for vendor invoices; a staff bill may have no file
+    fileUrl: { type: String, required: fileRequired },
+    originalFileName: { type: String, required: fileRequired },
+    mimeType: { type: String, required: fileRequired },
+    fileSize: { type: Number, required: fileRequired },
 
     document: { type: mongoose.Schema.Types.ObjectId, ref: "Document" },
 
@@ -60,6 +66,23 @@ const invoiceSchema = new mongoose.Schema(
       sparse: true,
     },
 
+    // ── Staff-created bills (Company Ledger → Add Bill) ──────────────────
+    // Absent on vendor invoices (treated as "vendor"); never set from a request
+    source: { type: String, enum: ["vendor", "staff"] },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    company: { type: mongoose.Schema.Types.ObjectId, ref: "Company" },
+    account: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+    // Invoice number lowercased without spaces: unique per company for staff bills
+    invoiceNumberKey: { type: String },
+    // Staff bills: every file of the bill (first = the file fields above).
+    // Older bills don't have it: their only known file is `document`.
+    // No [] default, so vendor invoices (and their responses) stay unchanged;
+    // a missing value is read as [].
+    documents: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Document" }],
+      default: undefined,
+    },
+
     confirmedAt: { type: Date },
     postedAt: { type: Date },
     postedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
@@ -70,5 +93,10 @@ const invoiceSchema = new mongoose.Schema(
 invoiceSchema.index({ workOrder: 1 });
 invoiceSchema.index({ status: 1 });
 invoiceSchema.index({ fileUrl: 1 }); // file access: stored URL → record
+// One staff bill per invoice number per company (staff bills only)
+invoiceSchema.index(
+  { company: 1, invoiceNumberKey: 1 },
+  { unique: true, partialFilterExpression: { source: "staff" } },
+);
 
 module.exports = mongoose.model("Invoice", invoiceSchema);
